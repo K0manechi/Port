@@ -1,0 +1,7 @@
+# Companies you believe have real moats, written down BEFORE you run the screen.
+# One 4- or 5-digit code per line. Anything after # is a comment.
+# The report shows where each one ended up and which rules it failed.
+# If most of them fail, either the thresholds or the list is off. Work out which before changing anything.
+#
+# Copy this file to known_moats.txt and fill it in, e.g.
+# 1234  # company name, why you think it has a moat
