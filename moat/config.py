@@ -70,6 +70,28 @@ class Config:
     data_dir: str = "data"
     out_dir: str = "out"
 
+    # ---- Phase 2: EDINET ----
+    edinet_url: str = "https://api.edinet-fsa.go.jp/api/v2"
+    edinet_pause_s: float = 1.0
+    edinet_lookback_days: int = 400  # covers every fiscal year-end once
+    phase2_statuses: tuple[str, ...] = ("pass", "near_miss")
+
+    # ---- Phase 2: LLM read ----
+    llm_model: str = "claude-sonnet-5-5"
+    llm_runs: int = 2                 # read each filing this many times, compare
+    llm_max_tokens: int = 6000
+    max_chars_per_section: int = 30_000
+    min_quote_chars: int = 8          # shorter quotes prove nothing
+    # The LLM already knows how companies did after any past filing, so a
+    # read of an old filing is contaminated. Refuse old screen dates.
+    max_asof_age_days: int = 60
+    # verdicts on the 0-8 total (mean of runs)
+    strong_total: float = 6.0
+    strong_min_barriers: float = 1.5
+    strong_min_pricing: float = 1.0
+    possible_total: float = 4.0
+    disagree_spread: int = 2          # a criterion scored 0 in one run, 2 in another
+
     rule_names: tuple[str, ...] = field(default_factory=lambda: tuple(RULES))
 
 

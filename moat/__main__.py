@@ -4,21 +4,29 @@
   python -m moat fetch  --asof 2026-11-26      download to data/raw (needs JQUANTS_API_KEY)
   python -m moat screen --asof 2026-11-26      run on the cache, write out/
   python -m moat screen --asof 2026-11-26 --known known_moats.txt
+  python -m moat read   --asof 2026-11-26      Phase 2 (needs EDINET_API_KEY, ANTHROPIC_API_KEY)
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
+import shutil
 import sys
+
+from pathlib import Path
 
 import pandas as pd
 
 from .config import Config
-from .demo import ASOF as DEMO_ASOF, make_demo
+from .demo import ASOF as DEMO_ASOF, fake_answer, make_demo, make_edinet_demo
+from .edinet import Edinet, EdinetError, edinet_key_from_env
 from .fundamentals import parse_bars, parse_fins, parse_master
 from .jquants import (JQuants, JQuantsError, api_key_from_env, cached_bars_window,
                       cached_fins, cached_master)
+from .phase2 import LookaheadError, check_asof, load_candidates, run_from_sources, write_phase2
+from .reader import AnthropicReader, FakeReader
 from .screen import known_moat_check, read_known, run_screen, write_outputs
 from .universe import base_universe
 
@@ -32,12 +40,21 @@ def _print_summary(funnel: dict, paths: dict) -> None:
 
 
 def cmd_demo(args, cfg: Config) -> int:
-    master, fins, bars, _ = make_demo()
+    print("Phase 1, synthetic market")
+    master, fins, bars, kinds = make_demo()
     m, f, b = parse_master(master), parse_fins(fins), parse_bars(bars)
     result, funnel = run_screen(m, f, b, DEMO_ASOF, cfg)
     known = known_moat_check(result, m, ["10010", "10020", "20010", "40010"])
     paths = write_outputs(result, funnel, DEMO_ASOF, cfg, known=known, tag="demo_")
     _print_summary(funnel, paths)
+
+    print("\nPhase 2, synthetic 有報 and a fake LLM")
+    demo_cfg = dataclasses.replace(cfg, data_dir=str(Path(cfg.data_dir, "demo")), edinet_pause_s=0.0)
+    shutil.rmtree(demo_cfg.data_dir, ignore_errors=True)
+    candidates = load_candidates(cfg, DEMO_ASOF, tag="demo_")
+    df, evidence, funnel2 = run_from_sources(demo_cfg, DEMO_ASOF, candidates,
+                                             make_edinet_demo(kinds), FakeReader(fake_answer(kinds)))
+    _print_summary(funnel2, write_phase2(df, evidence, funnel2, DEMO_ASOF, cfg, tag="demo_"))
     return 0
 
 
@@ -73,6 +90,20 @@ def cmd_screen(args, cfg: Config) -> int:
     return 0
 
 
+def cmd_read(args, cfg: Config) -> int:
+    cfg = dataclasses.replace(cfg, llm_runs=args.runs, llm_model=args.model)
+    check_asof(args.asof, cfg, args.allow_past)
+    candidates = load_candidates(cfg, args.asof)
+    if args.limit:
+        candidates = candidates.head(args.limit)
+    print(f"{len(candidates)} candidates from the Phase 1 screen ({', '.join(cfg.phase2_statuses)})")
+    client = Edinet(edinet_key_from_env(), cfg)
+    reader = AnthropicReader(cfg.llm_model, cfg.llm_max_tokens)
+    df, evidence, funnel = run_from_sources(cfg, args.asof, candidates, client, reader, progress=True)
+    _print_summary(funnel, write_phase2(df, evidence, funnel, args.asof, cfg))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m moat", description="TCI-style moat screen, Japan")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -84,12 +115,20 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("screen", help="run the screen on cached data")
     s.add_argument("--asof", default=today)
     s.add_argument("--known", help="file of codes you believe have moats, one per line")
+    r = sub.add_parser("read", help="Phase 2: read the 有報 of the Phase 1 shortlist with an LLM")
+    r.add_argument("--asof", default=today)
+    r.add_argument("--runs", type=int, default=Config.llm_runs, help="reads per filing")
+    r.add_argument("--model", default=Config.llm_model)
+    r.add_argument("--limit", type=int, default=0, help="only the first N candidates (try 5 first)")
+    r.add_argument("--allow-past", action="store_true",
+                   help="allow an old asof. The read will know the future, so don't treat it as a test.")
     args = p.parse_args(argv)
     cfg = Config()
     pd.set_option("display.width", 200)
     try:
-        return {"demo": cmd_demo, "fetch": cmd_fetch, "screen": cmd_screen}[args.cmd](args, cfg)
-    except (FileNotFoundError, JQuantsError) as e:
+        cmds = {"demo": cmd_demo, "fetch": cmd_fetch, "screen": cmd_screen, "read": cmd_read}
+        return cmds[args.cmd](args, cfg)
+    except (FileNotFoundError, JQuantsError, EdinetError, LookaheadError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

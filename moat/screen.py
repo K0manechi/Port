@@ -215,8 +215,8 @@ def write_outputs(result: pd.DataFrame, funnel: dict, asof: str, cfg: Config,
                _table(known)]
     rules = pd.DataFrame([{"rule": k, "checks": v[0], "Hohn's rule": v[1]} for k, v in RULES.items()])
     md += ["\n## Rules\n\n", _table(rules), "\n## Thresholds\n\n", "```\n"]
-    md += [f"{k} = {v}\n" for k, v in asdict(cfg).items()
-           if k not in {"base_url", "data_dir", "out_dir", "rule_names", "max_retries", "request_pause_s"}]
+    phase1 = list(asdict(cfg))[:list(asdict(cfg)).index("base_url")]  # fields above J-Quants
+    md += [f"{k} = {v}\n" for k, v in asdict(cfg).items() if k in phase1]
     md += ["```\n"]
     paths["report"].write_text("".join(md), encoding="utf-8")
     return paths
