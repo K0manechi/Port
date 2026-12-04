@@ -33,9 +33,12 @@ def company_metrics(rows: pd.DataFrame, cfg: Config) -> dict:
     sales, op, np_ = r["Sales"], r["OP"], r["NP"]
     margin = _safe_div(op, sales)
 
-    # After-tax operating profit over non-cash assets. Conservative stand-in
-    # for ROIC: it counts every liability as capital, so true ROIC is higher.
-    capital = r["TA"] - r["CashEq"].fillna(0.0)
+    # After-tax operating profit over total assets minus excess cash (cash
+    # above operating_cash_months of sales). Conservative stand-in for ROIC:
+    # it still counts every liability and any 政策保有株式 as capital, so true
+    # ROIC is higher. Phase 3 recomputes it properly from the 有報.
+    excess_cash = (r["CashEq"].fillna(0.0) - r["Sales"] * cfg.operating_cash_months / 12).clip(lower=0)
+    capital = r["TA"] - excess_cash
     roic = _safe_div(op * (1 - cfg.tax_rate), capital)
     roic_ok = roic.dropna()
     if len(roic_ok):

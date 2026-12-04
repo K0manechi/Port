@@ -111,8 +111,11 @@ def cached_document_lists(cfg: Config, asof: str, client: Edinet | None = None,
     return out
 
 
-def latest_yuho(records: list[dict], codes: list[str], asof: str) -> pd.DataFrame:
-    """Latest 有報 per company, submitted before asof, not withdrawn."""
+def latest_yuho(records: list[dict], codes: list[str], asof: str, n: int = 1) -> pd.DataFrame:
+    """Latest n 有報 per company, submitted before asof, not withdrawn.
+
+    With n > 1 the result has one row per filing, newest first per company.
+    """
     cols = ["code", "doc_id", "filer", "period_end", "submitted", "csv", "xbrl"]
     if not records:
         return pd.DataFrame(columns=cols)
@@ -127,7 +130,7 @@ def latest_yuho(records: list[dict], codes: list[str], asof: str) -> pd.DataFram
     df = df[df["submitted"] < pd.Timestamp(asof)]
     df["code"] = df["secCode"].astype(str).map(norm_code)
     df = df[df["code"].isin(set(codes))]
-    df = df.sort_values(["code", "submitted"]).drop_duplicates("code", keep="last")
+    df = df.sort_values(["code", "submitted"], ascending=[True, False]).groupby("code").head(n)
     return pd.DataFrame({
         "code": df["code"], "doc_id": df["docID"], "filer": df["filerName"],
         "period_end": df["periodEnd"], "submitted": df["submitted"],

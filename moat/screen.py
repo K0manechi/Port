@@ -64,8 +64,7 @@ def run_screen(master: pd.DataFrame, fins: pd.DataFrame, bars: pd.DataFrame,
                asof: str, cfg: Config) -> tuple[pd.DataFrame, dict]:
     funnel: dict[str, int | str] = {"listed": len(master)}
 
-    uni = base_universe(master, cfg)
-    funnel["prime_ex_financials"] = len(uni)
+    uni = base_universe(master, cfg, funnel)
 
     liq = liquidity(bars, asof, cfg)
     uni = uni.merge(liq, on="code", how="left")

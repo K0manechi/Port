@@ -73,6 +73,9 @@ class JQuants:
     def bars_daily(self, date: str) -> list[dict]:
         return self._get("/v2/equities/bars/daily", {"date": date})
 
+    def bars_range(self, code: str, start: str, end: str) -> list[dict]:
+        return self._get("/v2/equities/bars/daily", {"code": code, "from": start, "to": end})
+
 
 # ---------------------------------------------------------------- cache
 
@@ -160,6 +163,21 @@ def cached_bars_window(cfg: Config, asof: str, n_days: int,
         day -= dt.timedelta(days=1)
     if got < n_days:
         print(f"warning: only {got} of {n_days} trading days of prices found before {asof}.")
+    return out
+
+
+def cached_bars_range(cfg: Config, codes: Iterable[str], start: str, end: str,
+                      client: JQuants | None = None) -> list[dict]:
+    """Price history per code (Phase 3 correlation). One request per code, cached."""
+    out: list[dict] = []
+    for code in codes:
+        path = _raw(cfg, "bars_hist", f"{code}_{start}_{end}.json")
+        recs = _load(path)
+        if recs is None and client is not None:
+            recs = client.bars_range(code, start, end)
+            _save(path, recs)
+            time.sleep(cfg.request_pause_s)
+        out.extend(recs or [])
     return out
 
 

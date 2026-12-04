@@ -32,7 +32,7 @@ def _run(cfg, kinds):
 def test_candidates_are_pass_and_near_miss(demo):
     cfg, kinds = demo
     c = load_candidates(cfg, ASOF)
-    assert set(c["status"]) == {"pass", "near_miss"} and len(c) == 16
+    assert set(c["status"]) == {"pass", "near_miss"} and len(c) == 19
 
 
 def test_end_to_end_verdicts(demo):
@@ -50,8 +50,8 @@ def test_end_to_end_verdicts(demo):
     assert df.set_index("code").loc["10070", "doc_id"] == "S1001007"  # not withdrawn / late
     # moat-2 has no CSV: only the XBRL original was downloaded
     assert ("S1001002", 1) in edinet.doc_calls and ("S1001002", 5) not in edinet.doc_calls
-    assert funnel["strong"] == 5 and funnel["candidates"] == 16
-    assert len(reader.calls) == 15 * cfg.llm_runs
+    assert funnel["strong"] == 5 and funnel["candidates"] == 19
+    assert len(reader.calls) == 18 * cfg.llm_runs
     assert evidence["10010"]["pricing_power"]
 
 
@@ -67,7 +67,7 @@ def test_more_runs_more_calls(demo):
     cfg, kinds = demo
     cfg3 = dataclasses.replace(cfg, llm_runs=3)
     *_, reader = _run(cfg3, kinds)
-    assert len(reader.calls) == 15 * 3
+    assert len(reader.calls) == 18 * 3
 
 
 def test_report_shows_quotes(demo):

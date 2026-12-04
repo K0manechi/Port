@@ -4,19 +4,21 @@ A TCI-style stock screen for Japan, built in phases. The idea comes from Chris H
 
 - **Phase 1** screens TSE Prime on the numbers. It finds companies whose accounts look the way a moat business's accounts should look.
 - **Phase 2** reads the latest 有報 of each company that passed (or nearly passed) and scores the moat itself, with every point backed by a quote from the filing.
+- **Phase 3** checks the price and builds a portfolio of about 10 names. Hohn decides which businesses qualify, Buffett decides whether the price is right, and TCI's Japan angle adds a small governance bonus.
 
 ## Start here
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q        # 46 tests, a few seconds
-python -m moat demo        # both phases on synthetic data, no API keys needed
+python -m pytest -q        # 72 tests, about 10 seconds
+python -m moat demo        # all three phases on synthetic data, no API keys needed
 ```
 
-The demo writes two reports to `out/`:
+The demo writes three reports to `out/`:
 
 - `report_demo_2026-11-26.md` (Phase 1). Planted moat companies should pass. Planted traps shouldn't: cyclicals, a company whose margins collapsed after 2022, a levered one, a bank, an illiquid name.
 - `moat_report_demo_2026-11-26.md` (Phase 2). A fake LLM reads synthetic 有報. One of its quotes is made up (moat-3) and one company gets two runs that disagree (moat-5), so you can see what the checks do with each.
+- `portfolio_report_demo_2026-11-26.md` (Phase 3). moat-6 has a real moat at an extreme price and fails the price check. moat-4 is cheap with a big cross-shareholding book and tops the governance score. Three names share one moat bucket, so the 2-name cap drops one, and the two names in another shared bucket get a correlation flag.
 
 ## Real data
 
@@ -42,7 +44,7 @@ Before the first real run, copy `known_moats.example.txt` to `known_moats.txt` a
 
 | Rule | Passes when | Hohn's rule |
 |---|---|---|
-| `high_roic` | median after-tax return on non-cash assets is 10% or more, and above 8% in at least 70% of years | 1. Moat first |
+| `high_roic` | median after-tax operating profit over (total assets minus excess cash) is 10% or more, and above 8% in at least 70% of years. Excess cash is cash above 2 months of sales. | 1. Moat first |
 | `steady_margin` | median operating margin is 10% or more, with a standard deviation of 5 points or less | 1. Moat first |
 | `pricing_power` | average operating margin for fiscal years ending April 2022 or later is no more than 1 point below the average for years ending April 2018 to December 2021 | 2. Pricing power |
 | `cash_conversion` | median (CFO + CFI) / net profit is 0.7 or more | 5. Don't overpay |
@@ -50,7 +52,14 @@ Before the first real run, copy `known_moats.example.txt` to `known_moats.txt` a
 | `clean_balance_sheet` | latest equity ratio is 40% or more | 6. Skip what you can't see into |
 | `few_losses` | at most one loss year in ten | 1. Moat first |
 
-Before any of that, the universe is TSE Prime, minus banks, brokers, insurers and other finance (33-sector codes 7050, 7100, 7150, 7200), minus names trading under ¥100m a day.
+Before any of that, the universe is TSE Prime minus:
+
+- banks, brokers, insurers and other finance (33-sector codes 7050, 7100, 7150, 7200), always
+- sectors Hohn avoids: autos 3700, retail 6100, airlines 5150, steel 3450, nonferrous metals 3500, mining 1050, oil and coal 3300, shipping 5100. A code in `allow_codes.txt` comes back anyway (a parts maker filed under 輸送用機器, say).
+- codes in `exclude_codes.txt`: telecom, media and ad agencies, which sit inside 情報・通信業 and サービス業 next to good businesses
+- names trading under ¥100m a day
+
+Both lists are optional, one code per line, `#` for comments.
 
 Each company gets a status: `pass`, `near_miss` (failed one rule), `fail`, or `not_enough_data` (fewer than 6 annual reports). Passing names are ranked by a 0 to 100 score, the average percentile rank across the moat metrics.
 
@@ -103,6 +112,46 @@ Each read is cached under `data/llm/`, keyed by filing, model, prompt version an
 
 The model already knows how these companies did after any past filing. A 2019 read is graded with 2026 hindsight, so it isn't a test. `read` refuses a screen date more than 60 days old. `--allow-past` overrides that for looking around, but don't treat the result as evidence the method works. Judge Phase 2 going forward.
 
+## Phase 3: price check and portfolio
+
+```bash
+python -m moat portfolio --asof 2026-11-26 --capital 10000000 --known known_moats.txt
+python -m moat portfolio --asof 2027-07-15 --previous out/portfolio_2026-11-26.csv   # next July
+```
+
+It uses the Phase 1 and Phase 2 outputs for that date. With `EDINET_API_KEY` and `JQUANTS_API_KEY` set it fetches what it needs; without them it works from the cache. The first run walks EDINET daily lists 1,500 days back (about 1,070 lists, about 790 more than Phase 2 already cached) to find each company's last 4 有報. That takes about an hour, once.
+
+Each company goes through these gates in order. The report shows where each one stopped and why.
+
+| Step | Passes when | From |
+|---|---|---|
+| Phase 2 verdict | `strong` or `possible`. `check_by_hand` waits until you mark it in `reviewed_verdicts.csv` (`code,verdict`). | Phase 2 |
+| Phase 1 status | `pass`, or a near miss whose only failed rule was the equity ratio | Phase 1 |
+| 1. Operating ROIC | median 12% or more over the 有報 years, and no year below 8% | Hohn |
+| 2. Earnings quality | (CFO minus capex) / net income median 0.8 or more, capex / D&A median 1.5 or less, net debt / EBITDA under 2 or net cash | Buffett |
+| 3. Price | the 10-year FCF growth today's EV implies (reverse DCF, 8% discount, 1% terminal growth, from the last 3 years' average FCF) is at or below the company's 10-year sales growth | Buffett |
+
+Operating ROIC = after-tax operating profit / (equity + interest-bearing debt − excess cash − 投資有価証券). Operating profit doesn't include returns on securities, so they come out of the capital too.
+
+Everyone left gets a 0 to 100 score from percentile ranks:
+
+| Part | Weight | Made of |
+|---|---|---|
+| Moat | 40% | Phase 1 score and Phase 2 total, half each |
+| Earnings quality | 20% | the three Step 2 numbers |
+| Value | 25% | growth gap (record minus implied), FCF / EV minus the 10-year JGB yield |
+| Governance upside | 15% | net cash plus 政策保有株式 as % of market cap, PBR under 1 with a moat, 5-year payout (lower scores higher), a parent company, share of outside directors (lower scores higher) |
+
+Then the portfolio:
+
+1. Picks by score, at most 2 names per moat bucket, up to 10 names (15 at most). Buckets start as Phase 2's first moat type; fix them in `buckets.csv` (`code,bucket`).
+2. Starts from equal weights and trims to the caps: 20% per name, 30% per bucket, 50% weighted overseas sales. What can't be placed stays as cash, and the report says which caps bound.
+3. Rounds to 100-share lots for `--capital` yen and shows the cash left. A name where one lot costs more than its weight is flagged.
+4. Pulls 3 years of weekly prices for the names picked and the TOPIX ETF (1306), and flags pairs whose correlation is above 0.7, overall or in the market's worst 10% of weeks. A flag never adds or drops a name.
+5. With `--previous`, a holding gets 10 bonus points, so a newcomer has to beat it clearly. A holding is sold only if Phase 2 now says `weak`, operating ROIC was under 12% two years running, or the price implies more than twice its growth record. Failing a gate is not a reason to sell.
+
+Outputs: `out/portfolio_<date>.csv` (the names, weights, shares and every part of the score), `out/portfolio_candidates_<date>.csv` (everyone, with the stage they reached) and `out/portfolio_report_<date>.md`. The report ends with every weight and threshold used.
+
 ## No lookahead (Phase 1)
 
 A figure is only used if it was disclosed **before** the screen date. A 決算短信 released at 15:00 on the screen date doesn't count. If a year was restated, the latest version before the screen date wins. `tests/test_point_in_time.py` floods the data with absurd numbers dated after the screen date and checks that nothing changes. A second test checks that the same noise does change results once it's in the past, so the first test can't pass by accident.
@@ -113,13 +162,21 @@ A figure is only used if it was disclosed **before** the screen date. A 決算�
 2. **History depth.** Your plan decides how many years of fins data you get. The screen wants 10 and needs at least 6 (`min_years`).
 3. **EqAR scale.** Equity ratio may come back as 0.45 or 45. Both are handled, but spot-check one company.
 4. **Rail and infrastructure.** These often run equity ratios under 40%, so `clean_balance_sheet` will knock them out. TCI owns railways. Look at the near misses before deciding the rule is right.
-5. **The ROIC figure is conservative.** It counts every liability as capital, so real ROIC is higher. Treat the 10% bar as relative, not absolute.
+5. **The Phase 1 ROIC figure is conservative.** It counts every liability and every security as capital, so real ROIC is higher. That's why Phase 1 keeps its looser 10% bar and the 12% bar is applied in Phase 3, where the 有報 gives debt and securities.
 6. **CFI includes buying securities and acquisitions**, so cash conversion is noisy. The rule uses the median year to dampen that.
 
 For Phase 2:
 
 7. **Section names.** Sections are found by XBRL element name (`jpcrp_cor:BusinessRisksTextBlock` and so on), with the Japanese label as a fallback. On the first real run, check the `sections_found` column in `moat_<date>.csv`. If most companies show fewer than four, look at one CSV in `data/raw/edinet/docs/` and adjust `SECTIONS` in `moat/yuho.py`.
 8. **Read the evidence for your top 10.** The quote check stops made-up quotes. It doesn't stop a real quote being read the wrong way.
+
+For Phase 3:
+
+9. **Financial elements.** Capex, D&A, borrowings, dividends, buybacks and 投資有価証券 are found by `jppfs_cor` / `jpigp_cor` element names, with Japanese labels as a fallback (`moat/facts.py`). Check `detail_years`, `capex_da_median` and `nd_ebitda` in `portfolio_candidates_<date>.csv` for a few companies you know.
+10. **政策保有株式.** Read from 株式の保有状況 by label (純投資目的以外 ... 貸借対照表計上額). Where it isn't found, Step 4 falls back to 投資有価証券 and says so in `cross_holdings_source`.
+11. **Governance proxies.** Outside directors are counted from the sentence 「社外取締役は○名」 and divided by all officers (男性○名 女性○名), auditors included. A parent is any 「(親会社)」 in 関係会社の状況, listed or not. Both are rough; they carry a small weight.
+12. **Overseas sales.** Taken from Phase 2's quote-checked figure. Where the 有報 gave none, 50% is assumed and the report lists those names.
+13. **Adjusted prices.** Correlation uses `AdjC` from the daily bars if J-Quants sends it, else the close.
 
 ## Layout
 
@@ -136,7 +193,11 @@ moat/yuho.py          section extraction from the CSV or inline XBRL, quote norm
 moat/reader.py        rubric, JSON schema, Claude reader, fake reader for tests
 moat/evidence.py      quote check, combining runs, verdicts
 moat/phase2.py        Phase 2 pipeline, past-date guard, CSV and report
-tests/                46 tests
+moat/facts.py         有報 numbers and governance facts, several filings merged by year
+moat/valuation.py     reverse DCF
+moat/phase3.py        Phase 3 gates, score, report
+moat/portfolio.py     picking, caps, lots, correlation, changes since last time
+tests/                72 tests
 ```
 
 ## Roadmap
@@ -145,7 +206,7 @@ tests/                46 tests
 |---|---|---|
 | 1 | Universe and numbers screen | done |
 | 2 | Read the 有報 with an LLM, score the moat with checked quotes | done |
-| 3 | Price check (reverse DCF), about 10 names with a 20% cap, at most 30% and 2 names per moat bucket, a cap on combined overseas sales exposure, a price-correlation report that flags pairs above 0.7, write into the Scorecard sheet | next |
-| 4 | Paper portfolio, reviewed every July after 有報 season | |
+| 3 | Price check, score, portfolio with caps, correlation report, yearly rebalancing rules | done |
+| 4 | Paper portfolio, reviewed every July after 有報 season | next |
 
 This is a research tool built from public data, not investment advice.

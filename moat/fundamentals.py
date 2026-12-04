@@ -61,6 +61,17 @@ def parse_bars(records: list[dict]) -> pd.DataFrame:
     return out
 
 
+def parse_prices(records: list[dict]) -> pd.DataFrame:
+    """Daily closes for returns: the adjusted close (AdjC) where J-Quants gives one."""
+    df = pd.DataFrame(records)
+    if df.empty:
+        return pd.DataFrame(columns=["date", "code", "close"])
+    col = "AdjC" if "AdjC" in df.columns else "C"
+    return pd.DataFrame({"date": pd.to_datetime(df["Date"]),
+                         "code": df["Code"].astype(str).map(norm_code),
+                         "close": to_number(df[col].astype(object))})
+
+
 # ---------------------------------------------------------------- fins
 
 def parse_fins(records: list[dict]) -> pd.DataFrame:

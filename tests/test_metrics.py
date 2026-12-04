@@ -37,8 +37,8 @@ def test_metrics_by_hand():
     assert m["loss_years"] == 0
     assert m["equity_ratio"] == 0.5
     assert m["shares_out"] == 900.0
-    # ROIC proxy in year 1: 100 * 0.20 * 0.7 / (200 - 40) = 0.0875
-    first = 100 * 0.20 * 0.7 / 160
+    # ROIC proxy in year 1: excess cash = 40 - 100 * 2/12 = 23.3, so 14 / 176.7 = 0.079
+    first = 100 * 0.20 * 0.7 / (200 - (40 - 100 * 2 / 12))
     assert m["roic_median"] > first   # sales grow, assets don't
 
 

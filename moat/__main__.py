@@ -5,6 +5,7 @@
   python -m moat screen --asof 2026-11-26      run on the cache, write out/
   python -m moat screen --asof 2026-11-26 --known known_moats.txt
   python -m moat read   --asof 2026-11-26      Phase 2 (needs EDINET_API_KEY, ANTHROPIC_API_KEY)
+  python -m moat portfolio --asof 2026-11-26   Phase 3 (uses both keys if set, else the cache)
 """
 
 from __future__ import annotations
@@ -20,12 +21,15 @@ from pathlib import Path
 import pandas as pd
 
 from .config import Config
-from .demo import ASOF as DEMO_ASOF, fake_answer, make_demo, make_edinet_demo
+from .demo import (ASOF as DEMO_ASOF, DEMO_BUCKETS, demo_prices, fake_answer, make_demo,
+                   make_edinet_demo)
 from .edinet import Edinet, EdinetError, edinet_key_from_env
-from .fundamentals import parse_bars, parse_fins, parse_master
-from .jquants import (JQuants, JQuantsError, api_key_from_env, cached_bars_window,
-                      cached_fins, cached_master)
+from .fundamentals import annual_reports, parse_bars, parse_fins, parse_master, parse_prices
+from .jquants import (JQuants, JQuantsError, api_key_from_env, cached_bars_range,
+                      cached_bars_window, cached_fins, cached_master)
 from .phase2 import LookaheadError, check_asof, load_candidates, run_from_sources, write_phase2
+from .phase3 import (build_portfolio, load_details, load_phase_outputs, read_pairs, run_phase3,
+                     write_phase3)
 from .reader import AnthropicReader, FakeReader
 from .screen import known_moat_check, read_known, run_screen, write_outputs
 from .universe import base_universe
@@ -55,6 +59,19 @@ def cmd_demo(args, cfg: Config) -> int:
     df, evidence, funnel2 = run_from_sources(demo_cfg, DEMO_ASOF, candidates,
                                              make_edinet_demo(kinds), FakeReader(fake_answer(kinds)))
     _print_summary(funnel2, write_phase2(df, evidence, funnel2, DEMO_ASOF, cfg, tag="demo_"))
+
+    print("\nPhase 3, synthetic 有報 numbers and prices")
+    cfg = dataclasses.replace(cfg, capital=30_000_000.0)  # demo share prices are high
+    screen, moat_df = load_phase_outputs(cfg, DEMO_ASOF, tag="demo_")
+    edinet = make_edinet_demo(kinds)
+    details = load_details(demo_cfg, DEMO_ASOF, moat_df["code"].tolist(), edinet)
+    annual = annual_reports(f, DEMO_ASOF)
+    table, funnel3 = run_phase3(screen, moat_df, annual, details, cfg, buckets=DEMO_BUCKETS)
+    prices = parse_prices(demo_prices(moat_df["code"].tolist(), DEMO_BUCKETS))
+    result = build_portfolio(table, cfg, lambda codes: prices[prices["code"].isin(codes)], DEMO_ASOF)
+    known = ["10010", "10020", "10060", "20010", "40010"]
+    _print_summary(funnel3, write_phase3(table, funnel3, result, DEMO_ASOF, cfg, known=known,
+                                         screen=screen, tag="demo_"))
     return 0
 
 
@@ -63,7 +80,7 @@ def cmd_fetch(args, cfg: Config) -> int:
     print(f"master as of {args.asof} ...")
     master = parse_master(cached_master(cfg, args.asof, client))
     uni = base_universe(master, cfg)
-    print(f"  {len(master)} listed, {len(uni)} Prime ex-financials")
+    print(f"  {len(master)} listed, {len(uni)} Prime after sector and code exclusions")
     print(f"prices, last {cfg.liquidity_days} trading days ...")
     cached_bars_window(cfg, args.asof, cfg.liquidity_days, client)
     print(f"fins/summary for {len(uni)} companies (one request each, cached) ...")
@@ -104,6 +121,37 @@ def cmd_read(args, cfg: Config) -> int:
     return 0
 
 
+def cmd_portfolio(args, cfg: Config) -> int:
+    cfg = dataclasses.replace(cfg, capital=args.capital, jgb10y=args.jgb10y)
+    screen, moat_df = load_phase_outputs(cfg, args.asof)
+    codes = moat_df["code"].tolist()
+    jq_key, ed_key = api_key_from_env(), edinet_key_from_env()
+    jq = JQuants(jq_key, cfg) if jq_key else None
+    ed = Edinet(ed_key, cfg) if ed_key else None
+    if ed is None:
+        print("EDINET_API_KEY not set: using cached 有報 only")
+    annual = annual_reports(parse_fins(cached_fins(cfg, codes)), args.asof)
+    details = load_details(cfg, args.asof, codes, ed, progress=True)
+    previous = set()
+    if args.previous:
+        prev = pd.read_csv(args.previous, dtype={"code": str}, encoding="utf-8-sig")
+        previous = set(prev["code"])
+    table, funnel = run_phase3(screen, moat_df, annual, details, cfg,
+                               reviewed=read_pairs(cfg.reviewed_file, "verdict"),
+                               buckets=read_pairs(cfg.buckets_file, "bucket"), previous=previous)
+    start = (pd.Timestamp(args.asof) - pd.Timedelta(weeks=cfg.corr_weeks + 2)).date().isoformat()
+
+    def prices(codes):
+        if jq is None:
+            print("JQUANTS_API_KEY not set: using cached price history only")
+        return parse_prices(cached_bars_range(cfg, codes, start, args.asof, jq))
+
+    result = build_portfolio(table, cfg, prices, args.asof, previous)
+    known = read_known(args.known)
+    _print_summary(funnel, write_phase3(table, funnel, result, args.asof, cfg, known=known, screen=screen))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m moat", description="TCI-style moat screen, Japan")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -122,11 +170,18 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--limit", type=int, default=0, help="only the first N candidates (try 5 first)")
     r.add_argument("--allow-past", action="store_true",
                    help="allow an old asof. The read will know the future, so don't treat it as a test.")
+    q = sub.add_parser("portfolio", help="Phase 3: price check, score and portfolio")
+    q.add_argument("--asof", default=today)
+    q.add_argument("--capital", type=float, default=Config.capital, help="yen, for rounding to lots")
+    q.add_argument("--jgb10y", type=float, default=Config.jgb10y, help="10-year JGB yield, e.g. 0.029")
+    q.add_argument("--previous", help="last portfolio CSV, for the holder bonus and sell triggers")
+    q.add_argument("--known", help="file of codes you believe have moats")
     args = p.parse_args(argv)
     cfg = Config()
     pd.set_option("display.width", 200)
     try:
-        cmds = {"demo": cmd_demo, "fetch": cmd_fetch, "screen": cmd_screen, "read": cmd_read}
+        cmds = {"demo": cmd_demo, "fetch": cmd_fetch, "screen": cmd_screen, "read": cmd_read,
+                "portfolio": cmd_portfolio}
         return cmds[args.cmd](args, cfg)
     except (FileNotFoundError, JQuantsError, EdinetError, LookaheadError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
