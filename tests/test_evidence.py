@@ -1,5 +1,6 @@
 from moat.config import Config
 from moat.evidence import Source, combine, verify
+from moat.reader import MOAT_TYPES
 
 TEXT = {"business": "当社は国内で唯一、特定部品の製造承認を取得しております。",
         "policy": "原材料価格の上昇は販売価格の改定により転嫁いたしました。"}
@@ -68,3 +69,18 @@ def test_moat_type_needs_a_majority_of_runs():
     assert row["moat_types"] == ""
     row = combine([_verified(moats=m), _verified(moats=m), _verified()], Config())
     assert row["moat_types"] == "brand"
+
+
+def _tied(types):
+    m = [{"type": t, "claim": "", "quote": "特定部品の製造承認を取得", "section": "business"} for t in types]
+    return combine([_verified(moats=m), _verified(moats=m)], Config())["moat_types"]
+
+
+def test_tied_moat_types_keep_the_listed_order():
+    # phase 3 takes the first type as the bucket, so a tie must not fall back to set (hash) order
+    assert _tied(["regulation_or_license", "installed_base"]) == "regulation_or_license, installed_base"
+    assert _tied(["installed_base", "regulation_or_license", "installed_base"]) == \
+        "installed_base, regulation_or_license"
+    # two strings can collide in a set and keep insertion order by luck; nine both ways round cannot
+    assert _tied(MOAT_TYPES) == ", ".join(MOAT_TYPES)
+    assert _tied(MOAT_TYPES[::-1]) == ", ".join(MOAT_TYPES[::-1])

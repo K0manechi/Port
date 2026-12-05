@@ -72,9 +72,12 @@ def combine(runs: list[dict], cfg: Config) -> dict:
     row["disagree"] = ", ".join(c for c, s in spreads.items() if s >= cfg.disagree_spread)
     row["unverified_claims"] = sum(r["unverified"] for r in runs)
 
+    # dedupe per run in the model's own order (strongest first), not set order: set order follows
+    # the hash seed, and ties in most_common() keep insertion order, so a set made moat_types and
+    # the phase 3 bucket fallback (its first entry) change from process to process
     types = Counter()
     for r in runs:
-        for t in {m["type"] for m in r["moats"]}:
+        for t in dict.fromkeys(m["type"] for m in r["moats"]):
             types[t] += 1
     # a moat type counts if more than half the runs found evidence for it
     row["moat_types"] = ", ".join(t for t, n in types.most_common() if n * 2 > len(runs))
