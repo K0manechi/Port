@@ -488,8 +488,8 @@ def write_phase3(table: pd.DataFrame, funnel: dict, result: dict, asof: str, cfg
 
     md.append("\n## Weights and thresholds used\n\n```\n")
     fields = list(dataclasses.asdict(cfg))
-    start = fields.index("phase3_verdicts")
-    for k in fields[start:] + ["operating_cash_months", "tax_rate"]:
+    start, stop = fields.index("phase3_verdicts"), fields.index("bt_market_codes")
+    for k in fields[start:stop] + ["operating_cash_months", "tax_rate"]:
         md.append(f"{k} = {getattr(cfg, k)}\n")
     md.append("```\n\nJGB 10-year yield is shown in FCF/EV spread only. It is the same for every "
               "company, so it never changes a rank.\n")

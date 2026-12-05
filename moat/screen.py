@@ -29,26 +29,49 @@ RANKED = {  # metric -> higher is better?
 
 def _rule(cond: pd.Series, *inputs: pd.Series) -> pd.Series:
     """True / False, or <NA> where an input metric is missing."""
-    out = cond.astype("boolean")
-    missing = pd.concat(inputs, axis=1).isna().any(axis=1)
-    out[missing] = pd.NA
-    return out
+    missing = np.logical_or.reduce([i.isna().to_numpy() for i in inputs])
+    return pd.Series(pd.arrays.BooleanArray(cond.to_numpy(dtype=bool), missing), index=cond.index)
+
+
+# rule id -> the Config fields it reads. The backtest's threshold grid caches a
+# rule's result per distinct value of these fields, so keep this list complete
+# (tests/test_backtest.py checks it).
+RULE_FIELDS: dict[str, tuple[str, ...]] = {
+    "high_roic": ("min_roic_median", "min_share_years_above_floor"),
+    "steady_margin": ("min_op_margin_median", "max_op_margin_std"),
+    "pricing_power": ("min_margin_change",),
+    "cash_conversion": ("min_fcf_conversion",),
+    "runway": ("min_sales_cagr",),
+    "clean_balance_sheet": ("min_equity_ratio",),
+    "few_losses": ("max_loss_years",),
+}
+
+
+def rule_result(rule: str, m: pd.DataFrame, cfg: Config) -> pd.Series:
+    if rule == "high_roic":
+        return _rule((m["roic_median"] >= cfg.min_roic_median)
+                     & (m["roic_share_above_floor"] >= cfg.min_share_years_above_floor),
+                     m["roic_median"], m["roic_share_above_floor"])
+    if rule == "steady_margin":
+        return _rule((m["op_margin_median"] >= cfg.min_op_margin_median)
+                     & (m["op_margin_std"] <= cfg.max_op_margin_std),
+                     m["op_margin_median"], m["op_margin_std"])
+    if rule == "pricing_power":
+        return _rule(m["margin_change"] >= cfg.min_margin_change, m["margin_change"])
+    if rule == "cash_conversion":
+        return _rule(m["fcf_conversion"] >= cfg.min_fcf_conversion, m["fcf_conversion"])
+    if rule == "runway":
+        return _rule(m["sales_cagr"] >= cfg.min_sales_cagr, m["sales_cagr"])
+    if rule == "clean_balance_sheet":
+        return _rule(m["equity_ratio"] >= cfg.min_equity_ratio, m["equity_ratio"])
+    if rule == "few_losses":
+        return _rule(m["loss_years"] <= cfg.max_loss_years, m["loss_years"])
+    raise KeyError(rule)
 
 
 def evaluate_rules(m: pd.DataFrame, cfg: Config) -> pd.DataFrame:
-    r = pd.DataFrame(index=m.index)
-    r["high_roic"] = _rule((m["roic_median"] >= cfg.min_roic_median)
-                           & (m["roic_share_above_floor"] >= cfg.min_share_years_above_floor),
-                           m["roic_median"], m["roic_share_above_floor"])
-    r["steady_margin"] = _rule((m["op_margin_median"] >= cfg.min_op_margin_median)
-                               & (m["op_margin_std"] <= cfg.max_op_margin_std),
-                               m["op_margin_median"], m["op_margin_std"])
-    r["pricing_power"] = _rule(m["margin_change"] >= cfg.min_margin_change, m["margin_change"])
-    r["cash_conversion"] = _rule(m["fcf_conversion"] >= cfg.min_fcf_conversion, m["fcf_conversion"])
-    r["runway"] = _rule(m["sales_cagr"] >= cfg.min_sales_cagr, m["sales_cagr"])
-    r["clean_balance_sheet"] = _rule(m["equity_ratio"] >= cfg.min_equity_ratio, m["equity_ratio"])
-    r["few_losses"] = _rule(m["loss_years"] <= cfg.max_loss_years, m["loss_years"])
-    assert list(r.columns) == list(RULES)
+    r = pd.DataFrame({rule: rule_result(rule, m, cfg) for rule in RULES}, index=m.index)
+    assert list(r.columns) == list(RULE_FIELDS)
     return r
 
 
@@ -60,8 +83,10 @@ def quality_score(m: pd.DataFrame) -> pd.Series:
     return (pd.concat(ranks, axis=1).mean(axis=1) * 100).round(1)
 
 
-def run_screen(master: pd.DataFrame, fins: pd.DataFrame, bars: pd.DataFrame,
-               asof: str, cfg: Config) -> tuple[pd.DataFrame, dict]:
+def screen_metrics(master: pd.DataFrame, fins: pd.DataFrame, bars: pd.DataFrame,
+                   asof: str, cfg: Config) -> tuple[pd.DataFrame, dict]:
+    """Universe and per-company metrics. Nothing here depends on the rule thresholds,
+    so the backtest computes it once per date and re-applies thresholds cheaply."""
     funnel: dict[str, int | str] = {"listed": len(master)}
 
     uni = base_universe(master, cfg, funnel)
@@ -77,15 +102,29 @@ def run_screen(master: pd.DataFrame, fins: pd.DataFrame, bars: pd.DataFrame,
 
     annual = annual_reports(fins, asof)
     m = all_metrics(annual, uni["code"].tolist(), cfg)
-    df = uni.merge(m, on="code", how="left")
+    return uni.merge(m, on="code", how="left"), funnel
 
+
+def pass_mask(df: pd.DataFrame, cfg: Config) -> pd.Series:
+    """True where apply_rules() gives status "pass". A rule in cfg.optional_rules
+    with a missing input doesn't count against a company."""
+    ok = (df["n_years"] >= cfg.min_years).to_numpy()
+    for rule, res in evaluate_rules(df, cfg).items():
+        ok = ok & res.to_numpy(dtype=bool, na_value=rule in cfg.optional_rules)
+    return pd.Series(ok, index=df.index)
+
+
+def apply_rules(df: pd.DataFrame, cfg: Config, funnel: dict | None = None) -> pd.DataFrame:
+    """Rules, status and score on the output of screen_metrics()."""
+    funnel = {} if funnel is None else funnel
     enough = df["n_years"] >= cfg.min_years
     rules = evaluate_rules(df, cfg)
     df = pd.concat([df, rules.add_prefix("rule_")], axis=1)
 
+    required = [c for c in rules.columns if c not in cfg.optional_rules]
     passed = rules.eq(True).sum(axis=1)
     failed = rules.eq(False).sum(axis=1)
-    missing = rules.isna().sum(axis=1)
+    missing = rules[required].isna().sum(axis=1)
     df["rules_passed"] = passed
     df["failed_rules"] = rules.apply(
         lambda row: ", ".join([k for k, v in row.items() if v is False or v is np.False_]
@@ -110,7 +149,13 @@ def run_screen(master: pd.DataFrame, fins: pd.DataFrame, bars: pd.DataFrame,
     lead = ["code", "name", "name_en", "s33_name", "status", "quality_score", "rules_passed",
             "failed_rules", "market_cap", "avg_traded_value", "last_close"]
     rest = [c for c in df.columns if c not in lead]
-    return df[lead + rest].reset_index(drop=True), funnel
+    return df[lead + rest].reset_index(drop=True)
+
+
+def run_screen(master: pd.DataFrame, fins: pd.DataFrame, bars: pd.DataFrame,
+               asof: str, cfg: Config) -> tuple[pd.DataFrame, dict]:
+    df, funnel = screen_metrics(master, fins, bars, asof, cfg)
+    return apply_rules(df, cfg, funnel), funnel
 
 
 def known_moat_check(result: pd.DataFrame, master: pd.DataFrame, known: list[str]) -> pd.DataFrame:
