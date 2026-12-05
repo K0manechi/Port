@@ -434,6 +434,41 @@ def demo_prices(codes: list[str], buckets: dict[str, str], market: str = "13060"
     return out
 
 
+def demo_paper_prices(levels: dict[str, float], kinds: dict[str, str], market: str = "13060",
+                      start: str = "2026-06-01", end: str = "2027-12-31", seed: int = 5,
+                      split: tuple[str, str, int] | None = ("10020", "2027-04-01", 2)) -> list[dict]:
+    """Daily closes for the Phase 4 demo, running a year past ASOF.
+
+    Made up so the scorecard has something to show: moat names drift up,
+    squeezed names drift down, and the moat that failed the price check
+    (moat-6) de-rates. moat-2 splits 2-for-1: C halves on the split day and
+    AdjC, on the post-split basis, stays smooth. The book must not jump.
+    """
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range(start, end)
+    n = len(days)
+    mkt = rng.normal(0.0002, 0.009, n)
+    drift = {"moat": 0.0005, "squeezed": -0.0006}
+    out: list[dict] = []
+
+    def emit(code, close, adj):
+        out.extend({"Date": d.date().isoformat(), "Code": code, "C": f"{c:.1f}", "AdjC": f"{a:.4f}"}
+                   for d, c, a in zip(days, close, adj))
+
+    idx = 2000 * np.cumprod(1 + mkt)
+    emit(market, idx, idx)
+    for code in sorted(levels):
+        d = -0.0010 if code == "10060" else drift.get(kinds.get(code, ""), 0.0)
+        v = levels[code] * np.cumprod(1 + mkt + d + rng.normal(0, 0.008, n))
+        close, adj = v.copy(), v.copy()
+        if split and code == split[0]:
+            after = days >= pd.Timestamp(split[1])
+            close[after] = v[after] / split[2]
+            adj = v / split[2]
+        emit(code, close, adj)
+    return out
+
+
 def _score(score, quote, reason="demo"):
     return {"score": score, "reason": reason, "quote": quote if score else ""}
 

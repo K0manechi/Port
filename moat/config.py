@@ -159,6 +159,12 @@ class Config:
     incumbent_bonus: float = 10.0     # a newcomer must beat a holding by this many points
     extreme_price_multiple: float = 2.0  # sell if implied growth > this x the record
 
+    # ---- Phase 4: paper portfolio ----
+    paper_dir: str = "paper"          # ledger and snapshots; commit it after every step
+    review_month: int = 7             # July, once the March year-end 有報 are out
+    fee_bps: float = 10.0             # per trade, commission and slippage together
+    drift_band: float = 0.05          # a kept holding is resized only if this far off its target weight
+
     rule_names: tuple[str, ...] = field(default_factory=lambda: tuple(RULES))
 
 

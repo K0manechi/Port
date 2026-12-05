@@ -5,20 +5,22 @@ A TCI-style stock screen for Japan, built in phases. The idea comes from Chris H
 - **Phase 1** screens TSE Prime on the numbers. It finds companies whose accounts look the way a moat business's accounts should look.
 - **Phase 2** reads the latest 有報 of each company that passed (or nearly passed) and scores the moat itself, with every point backed by a quote from the filing.
 - **Phase 3** checks the price and builds a portfolio of about 10 names. Hohn decides which businesses qualify, Buffett decides whether the price is right, and TCI's Japan angle adds a small governance bonus.
+- **Phase 4** buys each portfolio on paper, reviews it every July and keeps score: against the TOPIX ETF, and gate by gate, so you can see which rules earn their keep.
 
 ## Start here
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q        # 72 tests, about 10 seconds
-python -m moat demo        # all three phases on synthetic data, no API keys needed
+python -m pytest -q        # 84 tests, about 10 seconds
+python -m moat demo        # all four phases on synthetic data, no API keys needed
 ```
 
-The demo writes three reports to `out/`:
+The demo writes four reports to `out/`:
 
 - `report_demo_2026-11-26.md` (Phase 1). Planted moat companies should pass. Planted traps shouldn't: cyclicals, a company whose margins collapsed after 2022, a levered one, a bank, an illiquid name.
 - `moat_report_demo_2026-11-26.md` (Phase 2). A fake LLM reads synthetic 有報. One of its quotes is made up (moat-3) and one company gets two runs that disagree (moat-5), so you can see what the checks do with each.
 - `portfolio_report_demo_2026-11-26.md` (Phase 3). moat-6 has a real moat at an extreme price and fails the price check. moat-4 is cheap with a big cross-shareholding book and tops the governance score. Three names share one moat bucket, so the 2-name cap drops one, and the two names in another shared bucket get a correlation flag.
+- `paper_report_demo_2027-11-30.md` (Phase 4). The book opens the day after the Phase 3 run and is marked a year later on made-up prices. At the July review, moat-1's re-read comes back weak, so it's sold, and moat-7 (held back last time by the bucket cap) takes its place. moat-2 splits 2-for-1 in April and the book's value doesn't jump.
 
 ## Real data
 
@@ -119,6 +121,8 @@ python -m moat portfolio --asof 2026-11-26 --capital 10000000 --known known_moat
 python -m moat portfolio --asof 2027-07-15 --previous out/portfolio_2026-11-26.csv   # next July
 ```
 
+Once the paper book is running (Phase 4), pass `--previous paper` instead: Phase 3 then takes what the book holds now.
+
 It uses the Phase 1 and Phase 2 outputs for that date. With `EDINET_API_KEY` and `JQUANTS_API_KEY` set it fetches what it needs; without them it works from the cache. The first run walks EDINET daily lists 1,500 days back (about 1,070 lists, about 790 more than Phase 2 already cached) to find each company's last 4 有報. That takes about an hour, once.
 
 Each company goes through these gates in order. The report shows where each one stopped and why.
@@ -152,6 +156,47 @@ Then the portfolio:
 
 Outputs: `out/portfolio_<date>.csv` (the names, weights, shares and every part of the score), `out/portfolio_candidates_<date>.csv` (everyone, with the stage they reached) and `out/portfolio_report_<date>.md`. The report ends with every weight and threshold used.
 
+## Phase 4: paper portfolio
+
+Phase 2 can't be backtested, so the method gets judged going forward. Phase 4 buys each Phase 3 portfolio on paper and keeps the record.
+
+```bash
+python -m moat paper start  --asof 2026-11-26 --capital 10000000   # the day after the Phase 3 run
+python -m moat paper report                                         # any time, default today
+# next July: fetch, screen, read, then
+python -m moat portfolio --asof 2027-07-15 --previous paper
+python -m moat paper review --asof 2027-07-15
+```
+
+How it trades:
+
+- Every trade fills at the close of the first trading day after the review date, so run `start` and `review` once that day has closed. Each trade pays 10 bp (`fee_bps`) for commission and slippage.
+- `start` buys the portfolio at its target weights for `--capital` yen, in 100-share lots. A book is opened once.
+- `review` runs in July only. It sells what left the portfolio and records Phase 3's reason in the ledger. It buys what came in. A holding that stays is left alone unless its weight is more than 5 points off target (`drift_band`).
+- Sells go first. Buys go from the biggest weight down while the cash lasts. A buy that doesn't fit is recorded as skipped. The book never borrows.
+- `--off-cycle` allows a review in another month, or a second one in the same year. The ledger marks it.
+- `start` and `review` refuse a date more than 60 days old, for the same reason Phase 2 does. `--allow-past` overrides that.
+
+Everything is kept in `paper/`:
+
+- `ledger.csv` has every trade, plus one row per review, so a review with nothing to trade is on record too. Rows are only ever added. Commit the folder after every `start` and `review`, and git history shows the record was made at the time and not edited later.
+- `snapshots/` has the Phase 3 candidate table and portfolio of each review, frozen.
+
+`report` marks the book with closes up to `--date` and writes `out/paper_report_<date>.md` and `out/paper_value_<date>.csv` (daily cash, positions, value, and the TOPIX ETF bought with the same capital). The report shows the return since the first fill and since the last review against the TOPIX ETF (1306), the worst fall from a high, holdings, P&L for every name ever held, turnover at each review and a month-by-month table.
+
+It ends with a scorecard. For each review, every candidate is followed from the first close after it, in groups:
+
+| Group | What it tests |
+|---|---|
+| `bought` against `scored, not bought` | the score and the caps |
+| `stopped at Step 3: price` | the price check. If these good businesses keep beating what was bought, the check is too strict |
+| `stopped at Steps 1-2: quality` | the operating ROIC and earnings-quality gates |
+| `Phase 2 strong`, `possible`, `weak` | the LLM read |
+
+Groups are equal-weighted. One year of a handful of names is mostly noise, so give it a few Julys before changing a threshold.
+
+Returns are price only. Dividends are left out of the book and the TOPIX ETF alike, so a book that yields more than the market looks a little worse than it is.
+
 ## No lookahead (Phase 1)
 
 A figure is only used if it was disclosed **before** the screen date. A 決算短信 released at 15:00 on the screen date doesn't count. If a year was restated, the latest version before the screen date wins. `tests/test_point_in_time.py` floods the data with absurd numbers dated after the screen date and checks that nothing changes. A second test checks that the same noise does change results once it's in the past, so the first test can't pass by accident.
@@ -178,6 +223,11 @@ For Phase 3:
 12. **Overseas sales.** Taken from Phase 2's quote-checked figure. Where the 有報 gave none, 50% is assumed and the report lists those names.
 13. **Adjusted prices.** Correlation uses `AdjC` from the daily bars if J-Quants sends it, else the close.
 
+For Phase 4:
+
+14. **Splits.** The book stores real shares and real closes, and turns them into returns with `C / AdjC` from the same download, so a split leaves the value unchanged (tested with a 2-for-1 and a 10-for-1). That depends on J-Quants sending `AdjC`. After a holding splits, check its share count in the report's holdings table.
+15. **Fills at the close.** An order placed the morning after a review would fill near the open. The close is used because every name has one in the daily bars. `fee_bps` covers some of the gap.
+
 ## Layout
 
 ```
@@ -197,7 +247,8 @@ moat/facts.py         有報 numbers and governance facts, several filings merge
 moat/valuation.py     reverse DCF
 moat/phase3.py        Phase 3 gates, score, report
 moat/portfolio.py     picking, caps, lots, correlation, changes since last time
-tests/                72 tests
+moat/paper.py         paper book: fills, append-only ledger, July reviews, marking, scorecard
+tests/                84 tests
 ```
 
 ## Roadmap
@@ -207,6 +258,6 @@ tests/                72 tests
 | 1 | Universe and numbers screen | done |
 | 2 | Read the 有報 with an LLM, score the moat with checked quotes | done |
 | 3 | Price check, score, portfolio with caps, correlation report, yearly rebalancing rules | done |
-| 4 | Paper portfolio, reviewed every July after 有報 season | next |
+| 4 | Paper portfolio, reviewed every July after 有報 season, scorecard by gate | done |
 
 This is a research tool built from public data, not investment advice.

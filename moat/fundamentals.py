@@ -72,6 +72,23 @@ def parse_prices(records: list[dict]) -> pd.DataFrame:
                          "close": to_number(df[col].astype(object))})
 
 
+def parse_closes(records: list[dict]) -> pd.DataFrame:
+    """Daily close (what you trade at) and adjusted close (what returns are measured on).
+
+    AdjC comes back on today's share basis, so after a split the past adjusted
+    closes change. Use both columns from the same download, never mix downloads.
+    """
+    df = pd.DataFrame(records)
+    if df.empty or "C" not in df.columns:
+        return pd.DataFrame(columns=["date", "code", "close", "adj"])
+    close = to_number(df["C"].astype(object))
+    adj = to_number(df["AdjC"].astype(object)) if "AdjC" in df.columns else close
+    out = pd.DataFrame({"date": pd.to_datetime(df["Date"]),
+                        "code": df["Code"].astype(str).map(norm_code),
+                        "close": close, "adj": adj.fillna(close)})
+    return out.dropna(subset=["close"]).reset_index(drop=True)
+
+
 # ---------------------------------------------------------------- fins
 
 def parse_fins(records: list[dict]) -> pd.DataFrame:
