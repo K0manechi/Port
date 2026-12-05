@@ -6,6 +6,7 @@
   python -m moat screen --asof 2026-11-26 --known known_moats.txt
   python -m moat read   --asof 2026-11-26      Phase 2 (needs EDINET_API_KEY, ANTHROPIC_API_KEY)
   python -m moat portfolio --asof 2026-11-26   Phase 3 (uses both keys if set, else the cache)
+  python -m moat backtest --start 2016         backtest, Monte Carlo, overfitting and Kelly
 """
 
 from __future__ import annotations
@@ -20,8 +21,10 @@ from pathlib import Path
 
 import pandas as pd
 
+from .backtest import load_history
+from .backtest_report import analyse, write_backtest
 from .config import Config
-from .demo import (ASOF as DEMO_ASOF, DEMO_BUCKETS, demo_prices, fake_answer, make_demo,
+from .demo import (ASOF as DEMO_ASOF, DEMO_BUCKETS, demo_history, demo_prices, fake_answer, make_demo,
                    make_edinet_demo)
 from .edinet import Edinet, EdinetError, edinet_key_from_env
 from .fundamentals import annual_reports, parse_bars, parse_fins, parse_master, parse_prices
@@ -44,6 +47,7 @@ def _print_summary(funnel: dict, paths: dict) -> None:
 
 
 def cmd_demo(args, cfg: Config) -> int:
+    base = cfg
     print("Phase 1, synthetic market")
     master, fins, bars, kinds = make_demo()
     m, f, b = parse_master(master), parse_fins(fins), parse_bars(bars)
@@ -72,6 +76,12 @@ def cmd_demo(args, cfg: Config) -> int:
     known = ["10010", "10020", "10060", "20010", "40010"]
     _print_summary(funnel3, write_phase3(table, funnel3, result, DEMO_ASOF, cfg, known=known,
                                          screen=screen, tag="demo_"))
+
+    print("\nBacktest, Monte Carlo, overfitting and Kelly, synthetic prices from 2020")
+    bt_cfg = dataclasses.replace(base, bt_min_enough=10)  # the demo market has 25 companies
+    paths = write_backtest(*analyse(demo_history(bt_cfg), bt_cfg), bt_cfg, tag="demo_", synthetic=True)
+    for k, path in paths.items():
+        print(f"{k:>10}: {path}")
     return 0
 
 
@@ -152,6 +162,23 @@ def cmd_portfolio(args, cfg: Config) -> int:
     return 0
 
 
+def cmd_backtest(args, cfg: Config) -> int:
+    cfg = dataclasses.replace(cfg, mc_paths=args.paths, mc_random_portfolios=args.random,
+                              mc_seed=args.seed, bt_cost_bp=args.cost_bp, bt_rf=args.rf)
+    key = api_key_from_env()
+    client = JQuants(key, cfg) if key else None
+    if client is None:
+        print("JQUANTS_API_KEY not set: using cached data only")
+    h = load_history(cfg, args.start, args.end, client, progress=True)
+    b, mc, rnd, grid, kel = analyse(h, cfg, grid=not args.no_grid, progress=True)
+    s = b.stats
+    print(f"CAGR {s.loc['strategy', 'cagr']:.1%}, TOPIX {s.loc['benchmark', 'cagr']:.1%}, "
+          f"equal-weight universe {s.loc['universe', 'cagr']:.1%}")
+    for k, path in write_backtest(b, mc, rnd, grid, kel, cfg).items():
+        print(f"{k:>10}: {path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m moat", description="TCI-style moat screen, Japan")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -176,14 +203,25 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--jgb10y", type=float, default=Config.jgb10y, help="10-year JGB yield, e.g. 0.029")
     q.add_argument("--previous", help="last portfolio CSV, for the holder bonus and sell triggers")
     q.add_argument("--known", help="file of codes you believe have moats")
+    b = sub.add_parser("backtest", help="backtest the Phase 1 screen, then Monte Carlo, "
+                                        "overfitting checks and Kelly sizing")
+    b.add_argument("--start", type=int, default=2016,
+                   help="first rebalance year. Needs min_years of results before it")
+    b.add_argument("--end", default=today, help="last day of prices to use")
+    b.add_argument("--paths", type=int, default=Config.mc_paths, help="bootstrap paths")
+    b.add_argument("--random", type=int, default=Config.mc_random_portfolios, help="random portfolios")
+    b.add_argument("--seed", type=int, default=Config.mc_seed)
+    b.add_argument("--cost-bp", type=float, default=Config.bt_cost_bp, help="cost per yen traded, bp")
+    b.add_argument("--rf", type=float, default=Config.bt_rf, help="yearly cash rate, e.g. 0.005")
+    b.add_argument("--no-grid", action="store_true", help="skip the threshold grid (overfitting checks)")
     args = p.parse_args(argv)
     cfg = Config()
     pd.set_option("display.width", 200)
     try:
         cmds = {"demo": cmd_demo, "fetch": cmd_fetch, "screen": cmd_screen, "read": cmd_read,
-                "portfolio": cmd_portfolio}
+                "portfolio": cmd_portfolio, "backtest": cmd_backtest}
         return cmds[args.cmd](args, cfg)
-    except (FileNotFoundError, JQuantsError, EdinetError, LookaheadError, RuntimeError) as e:
+    except (FileNotFoundError, JQuantsError, EdinetError, LookaheadError, RuntimeError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

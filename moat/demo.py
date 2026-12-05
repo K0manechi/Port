@@ -492,3 +492,82 @@ def fake_answer(kinds: dict[str, str]):
         }
 
     return answer
+
+
+# ================================================================ Backtest demo
+#
+# Daily bars from March 2020 for every demo company and the TOPIX ETF, so the
+# Phase 1 screen can be re-run every June from 2020. Moat names drift up,
+# squeezed names turn down once costs rise in 2022, cyclicals swing. Two
+# events the backtest has to handle: moat-8 is bought out and delisted in
+# April 2024, and moat-2 splits 2-for-1 in October 2023 (C halves, AdjC doesn't).
+
+BT_START = "2020-03-02"
+DELISTED = {"10080": "2024-04-26"}          # last trading day
+SPLITS = {"10020": ("2023-10-02", 2.0)}     # first day at the new share count
+_DRIFT = {  # kind: (beta, yearly alpha, yearly own volatility)
+    "moat": (0.8, 0.05, 0.18), "illiquid": (0.8, 0.05, 0.18), "standard": (0.8, 0.05, 0.18),
+    "cyclical": (1.4, -0.02, 0.30), "squeezed": (1.0, 0.01, 0.22), "levered": (1.1, 0.0, 0.20),
+    "bank": (1.0, 0.0, 0.18)}
+
+
+def demo_backtest_bars(kinds: dict[str, str], market: str = "13060", seed: int = 5) -> list[dict]:
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range(BT_START, ASOF)
+    n = len(days)
+    mkt = rng.normal(0.06 / 252, 0.16 / np.sqrt(252), n)
+    bear = (days >= "2022-01-01") & (days < "2022-07-01")   # a 25% fall for the drawdown checks
+    mkt[bear] -= 0.25 / bear.sum()
+    series = {market: (mkt, 5e10)}
+    for code, kind in kinds.items():
+        beta, alpha, vol = _DRIFT[kind]
+        a = np.full(n, alpha / 252)
+        if kind == "squeezed":
+            a[days >= "2022-04-01"] = -0.10 / 252
+        r = beta * mkt + a + rng.normal(0, vol / np.sqrt(252), n)
+        if code in DELISTED:  # tender offer at a 35% premium, then flat until delisting
+            ann = days.get_indexer([pd.Timestamp("2024-02-14")])[0]
+            r[ann] = 0.35
+            r[ann + 1:] = rng.normal(0, 0.0005, n - ann - 1)
+        tv = 5e6 if kind == "illiquid" else rng.uniform(5e8, 5e9)
+        series[code] = (r, tv)
+    out = []
+    for code, (r, tv) in series.items():
+        adj = 1000 * np.cumprod(1 + r)
+        last = pd.Timestamp(DELISTED.get(code, ASOF))
+        split_day, ratio = SPLITS.get(code, (None, 1.0))
+        for d, p in zip(days, adj):
+            if d > last:
+                break
+            raw = p * ratio if split_day and d < pd.Timestamp(split_day) else p
+            out.append({"Date": d.date().isoformat(), "Code": code, "C": f"{raw:.2f}", "AdjC": f"{p:.2f}",
+                        "Va": f"{tv * rng.uniform(0.8, 1.2):.0f}"})
+    return out
+
+
+def demo_history(cfg):
+    """The backtest History for the synthetic market (see moat.backtest)."""
+    master, fins, _, kinds = make_demo()
+    return history_from_records(master, fins, demo_backtest_bars(kinds), cfg)
+
+
+def history_from_records(master: list[dict], fins: list[dict], bars: list[dict], cfg):
+    """A History from raw J-Quants-shaped records: month-end closes from the daily bars."""
+    from .backtest import build_history
+    from .fundamentals import parse_bars, parse_fins, parse_master, parse_prices
+
+    m = parse_master(master)
+    daily = parse_bars(bars)
+    px = parse_prices(bars)
+    month_end = px.groupby(px["date"].dt.to_period("M"))["date"].transform("max")
+    px = px[(px["date"] == month_end) & (px["date"] >= pd.Timestamp("2020-06-01"))]
+    prices = px.pivot(index="date", columns="code", values="close").sort_index()
+
+    def master_at(day):
+        gone = {c for c, d in DELISTED.items() if pd.Timestamp(d) < day}
+        return m[~m["code"].isin(gone)].reset_index(drop=True)
+
+    def bars_before(day):
+        return daily[(daily["date"] < day) & (daily["date"] >= day - pd.Timedelta(days=120))]
+
+    return build_history(prices, master_at, bars_before, parse_fins(fins), cfg)

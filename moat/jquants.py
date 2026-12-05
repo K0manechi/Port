@@ -133,6 +133,20 @@ def cached_fins(cfg: Config, codes: Iterable[str], client: JQuants | None = None
     return out
 
 
+def cached_bars_day(cfg: Config, day: dt.date, client: JQuants | None = None) -> list[dict] | None:
+    """Every stock's bar for one day. [] for a holiday, None if not cached and no client."""
+    path = _raw(cfg, "bars", f"{day.isoformat()}.json")
+    recs = _load(path)
+    if recs is None and client is not None:
+        recs = client.bars_daily(day.isoformat())
+        # An empty answer for a recent day may only mean "not published
+        # yet", so cache empties only for days at least a week old.
+        if recs or day < dt.date.today() - dt.timedelta(days=7):
+            _save(path, recs)
+        time.sleep(cfg.request_pause_s)
+    return recs
+
+
 def cached_bars_window(cfg: Config, asof: str, n_days: int,
                        client: JQuants | None = None) -> list[dict]:
     """Daily bars for the last n_days trading days on or before asof.
@@ -147,16 +161,7 @@ def cached_bars_window(cfg: Config, asof: str, n_days: int,
     while got < n_days and tries < n_days * 2 + 15:
         tries += 1
         if day.weekday() < 5:
-            ds = day.isoformat()
-            path = _raw(cfg, "bars", f"{ds}.json")
-            recs = _load(path)
-            if recs is None and client is not None:
-                recs = client.bars_daily(ds)
-                # An empty answer for a recent day may only mean "not published
-                # yet", so cache empties only for days at least a week old.
-                if recs or day < dt.date.today() - dt.timedelta(days=7):
-                    _save(path, recs)
-                time.sleep(cfg.request_pause_s)
+            recs = cached_bars_day(cfg, day, client)
             if recs:
                 out.extend(recs)
                 got += 1
@@ -164,6 +169,20 @@ def cached_bars_window(cfg: Config, asof: str, n_days: int,
     if got < n_days:
         print(f"warning: only {got} of {n_days} trading days of prices found before {asof}.")
     return out
+
+
+def month_end_bars(cfg: Config, year: int, month: int, not_after: dt.date,
+                   client: JQuants | None = None) -> tuple[dt.date | None, list[dict]]:
+    """The month's last trading day on or before not_after, and every stock's bar that day."""
+    first = dt.date(year, month, 1)
+    day = min((first + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1), not_after)
+    while day >= first:
+        if day.weekday() < 5:
+            recs = cached_bars_day(cfg, day, client)
+            if recs:
+                return day, recs
+        day -= dt.timedelta(days=1)
+    return None, []
 
 
 def cached_bars_range(cfg: Config, codes: Iterable[str], start: str, end: str,

@@ -5,20 +5,22 @@ A TCI-style stock screen for Japan, built in phases. The idea comes from Chris H
 - **Phase 1** screens TSE Prime on the numbers. It finds companies whose accounts look the way a moat business's accounts should look.
 - **Phase 2** reads the latest 有報 of each company that passed (or nearly passed) and scores the moat itself, with every point backed by a quote from the filing.
 - **Phase 3** checks the price and builds a portfolio of about 10 names. Hohn decides which businesses qualify, Buffett decides whether the price is right, and TCI's Japan angle adds a small governance bonus.
+- **Backtest** re-runs the Phase 1 screen every June from 2016 on what was public at the time. A Monte Carlo, an overfitting test and the Kelly criterion then ask how much of the result is luck and how much capital it deserves.
 
 ## Start here
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q        # 72 tests, about 10 seconds
-python -m moat demo        # all three phases on synthetic data, no API keys needed
+python -m pytest -q        # 100 tests, about 20 seconds
+python -m moat demo        # all three phases and the backtest on synthetic data, no API keys needed
 ```
 
-The demo writes three reports to `out/`:
+The demo writes four reports to `out/`:
 
 - `report_demo_2026-11-26.md` (Phase 1). Planted moat companies should pass. Planted traps shouldn't: cyclicals, a company whose margins collapsed after 2022, a levered one, a bank, an illiquid name.
 - `moat_report_demo_2026-11-26.md` (Phase 2). A fake LLM reads synthetic 有報. One of its quotes is made up (moat-3) and one company gets two runs that disagree (moat-5), so you can see what the checks do with each.
 - `portfolio_report_demo_2026-11-26.md` (Phase 3). moat-6 has a real moat at an extreme price and fails the price check. moat-4 is cheap with a big cross-shareholding book and tops the governance score. Three names share one moat bucket, so the 2-name cap drops one, and the two names in another shared bucket get a correlation flag.
+- `backtest_report_demo_2020-06-30_2026-11-26.md` (backtest). Squeezed names pass until June 2024, when the pricing-power rule first has two years of data, and then drop out. moat-8 is bought out and delisted in 2024, so the data checks list it. moat-2 splits 2-for-1 and doesn't show as a loss. The demo universe has only 25 companies, so most threshold variants hold the same names and the report warns that its PBO is noisy.
 
 ## Real data
 
@@ -152,9 +154,51 @@ Then the portfolio:
 
 Outputs: `out/portfolio_<date>.csv` (the names, weights, shares and every part of the score), `out/portfolio_candidates_<date>.csv` (everyone, with the stage they reached) and `out/portfolio_report_<date>.md`. The report ends with every weight and threshold used.
 
+## Backtest, Monte Carlo, overfitting and Kelly
+
+```bash
+python -m moat backtest --start 2016                # downloads what it needs if JQUANTS_API_KEY is set
+python -m moat backtest --start 2016 --no-grid      # skip the overfitting grid
+python -m moat backtest --start 2016 --rf 0.005 --cost-bp 15
+```
+
+Phase 2 can't be backtested and Phase 3 needs years of 有報 numbers per company, so this tests the numbers screen they start from. Every June it:
+
+1. Takes the company list on the month's last trading day (`/v2/equities/master` for that date, so companies that later delisted are in it). Before the April 2022 market reform it uses the First Section (`0101`) in place of Prime.
+2. Runs the Phase 1 screen on 決算短信 disclosed before that day and the 60 trading days of prices before it.
+3. Buys the top 10 passes by score at that day's close, equal weight, 20% at most per name, the rest in cash. 10 bp per yen traded.
+4. Marks the portfolio at every month-end until the next June. A name with no price at a month-end has been delisted: it's sold at the last month-end close and the money sits in cash.
+
+`pricing_power` compares margins before and after 2022, so nobody could check it before June 2024. Until then a missing value doesn't count against a company (`bt_optional_rules`).
+
+The strategy is compared with TOPIX (the 1306 ETF) and with an equal-weight portfolio of every company the screen ranked that year. If it doesn't beat the second, the rules add nothing over the universe they start from. Returns are price only on all sides.
+
+Then three checks, all in the same report:
+
+| Check | What it does | What to look for |
+|---|---|---|
+| Monte Carlo: bootstrap | Draws 5,000 ten-year paths from 12-month blocks of the backtest's own months, strategy and TOPIX together | the spread of CAGRs, the worst drawdowns, and how often the strategy trails TOPIX over 1, 3, 5 and 10 years |
+| Monte Carlo: random portfolios | 1,000 portfolios with the strategy's name count at each rebalance, names drawn at random from the same ranked universe | p-value below 0.05: the picks are unlikely to be luck |
+| Overfitting: one at a time | Moves each threshold to its neighbours in the grid, the rest at the live setting | results that hold up across neighbours. A screen that only works at one value is fitted to the past |
+| Overfitting: PBO | Backtests all 729 combinations in `of_grid`, then CSCV: for each way to split the months into two halves, does the best variant on one half stay above the median on the other? | PBO well below 0.5. Around 0.5 means the best backtest is no better than a random variant |
+| Overfitting: deflated Sharpe | The live Sharpe, after allowing for how many variants were tried (correlated variants count as fewer), the track length, skew and fat tails | 0.95 or more |
+| Kelly | The share of capital that grows wealth fastest if the backtest's months are the truth, re-estimated on 2,000 resamples | the recommendation: half the lower-quartile estimate, at most 100% (no margin) |
+
+Kelly is sized for the whole strategy, not stock by stock: ten stocks' expected returns can't be estimated well enough to size them one at a time, and the strategy's months already include how its names moved together. The report shows the growth and drawdowns at a quarter, half, full investment and full Kelly, so you can see what overbetting costs.
+
+All settings sit in `moat/config.py` under `bt_`, `mc_`, `of_` and `kelly_`, and the report ends with every value used. `of_grid` can vary any rule threshold plus `target_names` and `max_weight`. Fields that change the metrics themselves (`min_years`, `roic_floor`, the liquidity floor) are refused, because the metrics are computed once per date.
+
+Outputs, named by the first rebalance and the last month-end: `out/backtest_report_*.md`, `out/backtest_monthly_*.csv` (returns and value of all three), `out/backtest_holdings_*.csv` (every pick, its score and its return over the year) and `out/backtest_grid_*.csv` (every variant).
+
+What it costs the first time, for 2016 to 2026: one company list per June, about 130 month-end price files and 650 daily ones for the liquidity windows (each holds every stock that day, so expect several hundred MB), and `fins/summary` for every company that was in the universe in any year, including delisted ones. Everything is cached under `data/raw/`.
+
+What it can't tell you: whether Phases 2 and 3 add anything, and how much the live thresholds owe to hindsight. They were set in 2026 by someone who knew how 2016 to 2026 went. The grid checks measure the variants tried, not that. A backtest can reject a method. It can't prove one.
+
 ## No lookahead (Phase 1)
 
 A figure is only used if it was disclosed **before** the screen date. A 決算短信 released at 15:00 on the screen date doesn't count. If a year was restated, the latest version before the screen date wins. `tests/test_point_in_time.py` floods the data with absurd numbers dated after the screen date and checks that nothing changes. A second test checks that the same noise does change results once it's in the past, so the first test can't pass by accident.
+
+The backtest gets the same test in `tests/test_backtest.py`: restated results disclosed on or after a June rebalance, and no trading after it, leave that rebalance's screen, picks and every month's return up to it unchanged. Disclosed a day earlier, the same flood empties the shortlist.
 
 ## Check these on your first real download
 
@@ -178,6 +222,13 @@ For Phase 3:
 12. **Overseas sales.** Taken from Phase 2's quote-checked figure. Where the 有報 gave none, 50% is assumed and the report lists those names.
 13. **Adjusted prices.** Correlation uses `AdjC` from the daily bars if J-Quants sends it, else the close.
 
+For the backtest:
+
+14. **Market codes before 2022.** The company list for a 2016 date should show the First Section as `0101`. If the funnel's `prime` count is 0 for the early years, look at the `Mkt` values in `data/raw/master/<date>.json` and adjust `bt_market_codes`.
+15. **History depth.** The first June needs 6 years of annual results before it (`min_years`). The report's year table shows how many companies had enough history each year and warns below 30. If your plan's history is short, start later.
+16. **Delisted companies.** Check that `fins/summary` returns history for a company that delisted before today. If it comes back empty, the early years lose those names and the backtest leans towards survivors.
+17. **Adjusted prices again.** The price files are fetched at different times. If a stock splits between two runs, the month that joins old and new files shows a false move. The report flags any held name that fell 40% or more, or doubled, in one month. Delete `data/raw/bars/` and refetch if you see one.
+
 ## Layout
 
 ```
@@ -197,7 +248,12 @@ moat/facts.py         有報 numbers and governance facts, several filings merge
 moat/valuation.py     reverse DCF
 moat/phase3.py        Phase 3 gates, score, report
 moat/portfolio.py     picking, caps, lots, correlation, changes since last time
-tests/                72 tests
+moat/backtest.py      history from the cache, yearly screen, portfolio engine, statistics
+moat/montecarlo.py    block bootstrap, random portfolios
+moat/overfit.py       threshold grid, PBO by CSCV, deflated Sharpe
+moat/kelly.py         Kelly fraction, bootstrap haircut, sizing table
+moat/backtest_report.py  runs the four checks and writes the report
+tests/                100 tests
 ```
 
 ## Roadmap
@@ -207,6 +263,7 @@ tests/                72 tests
 | 1 | Universe and numbers screen | done |
 | 2 | Read the 有報 with an LLM, score the moat with checked quotes | done |
 | 3 | Price check, score, portfolio with caps, correlation report, yearly rebalancing rules | done |
+| – | Backtest of the numbers layer, Monte Carlo, overfitting checks, Kelly sizing | done |
 | 4 | Paper portfolio, reviewed every July after 有報 season | next |
 
 This is a research tool built from public data, not investment advice.

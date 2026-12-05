@@ -79,6 +79,9 @@ class Config:
     # Moats rarely lose money. One loss year allowed (COVID hit rail and
     # aerospace hard in FY2020).
     max_loss_years: int = 1
+    # Rules here don't count against a company when their input is missing. Empty for the
+    # live screen; the backtest fills it from bt_optional_rules.
+    optional_rules: tuple[str, ...] = ()
 
     # ---- output ----
     near_miss_fails: int = 1  # also list names failing this many rules
@@ -160,6 +163,42 @@ class Config:
     extreme_price_multiple: float = 2.0  # sell if implied growth > this x the record
 
     rule_names: tuple[str, ...] = field(default_factory=lambda: tuple(RULES))
+
+    # ---- Backtest (the numbers layer only: Phase 2 can't be backtested) ----
+    # Prime, or the First Section (0101) before the April 2022 market reform
+    bt_market_codes: tuple[str, ...] = ("0111", "0101")
+    bt_rebalance_month: int = 6       # trade at the close of the month's last trading day
+    bt_cost_bp: float = 10.0          # cost of every yen bought or sold, in basis points
+    bt_rf: float = 0.0                # yearly cash rate, for Sharpe and Kelly
+    # pricing_power compares margins before and after 2022. Before mid-2024 nobody
+    # could check it, so a missing value doesn't count against a company.
+    bt_optional_rules: tuple[str, ...] = ("pricing_power",)
+    bt_min_enough: int = 30           # warn when fewer companies have enough history
+
+    # ---- Monte Carlo ----
+    mc_paths: int = 5000
+    mc_block_months: int = 12         # resample whole years: keeps runs of good and bad months
+    mc_horizon_years: int = 10
+    mc_random_portfolios: int = 1000
+    mc_seed: int = 7
+
+    # ---- Overfitting ----
+    # Every combination is backtested (3^6 = 729). The live thresholds must be in the grid.
+    of_grid: dict = field(default_factory=lambda: {
+        "min_roic_median": (0.08, 0.10, 0.12),
+        "min_op_margin_median": (0.08, 0.10, 0.12),
+        "min_fcf_conversion": (0.5, 0.7, 0.9),
+        "min_sales_cagr": (0.0, 0.02, 0.04),
+        "min_equity_ratio": (0.3, 0.4, 0.5),
+        "target_names": (5, 10, 15),
+    })
+    of_blocks: int = 10               # CSCV: months split into this many blocks (even)
+
+    # ---- Kelly ----
+    kelly_fraction: float = 0.5       # half Kelly
+    kelly_quantile: float = 0.25      # plan on the lower-quartile bootstrap estimate, not the point
+    kelly_max: float = 1.0            # no margin
+    kelly_borrow_spread: float = 0.01 # over bt_rf, on money borrowed above 1x (shown, not advised)
 
 
 # rule id -> (what it checks, which of Hohn's rules it stands for)
