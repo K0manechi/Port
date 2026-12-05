@@ -108,15 +108,33 @@ def cached_master(cfg: Config, date: str, client: JQuants | None = None) -> list
     return recs
 
 
+def _fetched_before(path: Path, asof: str | None) -> bool:
+    """True if the cached file was downloaded on a day before asof, so it can't
+    hold what was disclosed between that download and asof."""
+    if asof is None or not path.exists():
+        return False
+    return dt.date.fromtimestamp(path.stat().st_mtime) < dt.date.fromisoformat(asof)
+
+
+def fins_fetched_before(cfg: Config, codes: Iterable[str], asof: str) -> list[str]:
+    """Codes whose cached fins/summary is older than asof (screen it and you miss
+    every 決算短信 since the download)."""
+    return [c for c in codes if _fetched_before(Path(cfg.data_dir, "raw", "fins_summary", f"{c}.json"), asof)]
+
+
 def cached_fins(cfg: Config, codes: Iterable[str], client: JQuants | None = None,
-                refresh: bool = False, progress: bool = False) -> list[dict]:
-    """fins/summary for each code. One request per company, full history."""
+                refresh: bool = False, progress: bool = False, asof: str | None = None) -> list[dict]:
+    """fins/summary for each code. One request per company, full history.
+
+    With a client and asof, a cache downloaded before asof is downloaded again.
+    """
     out: list[dict] = []
     codes = list(codes)
     missing: list[str] = []
     for i, code in enumerate(codes):
         path = _raw(cfg, "fins_summary", f"{code}.json")
-        recs = None if refresh else _load(path)
+        stale = client is not None and _fetched_before(path, asof)
+        recs = None if refresh or stale else _load(path)
         if recs is None:
             if client is None:
                 missing.append(code)

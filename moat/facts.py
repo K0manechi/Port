@@ -38,6 +38,11 @@ ITEMS: dict[str, tuple[list[str], list[str]]] = {
     "investment_securities": (["InvestmentSecurities"], ["投資有価証券"]),
 }
 
+# Items whose label fallback must match the whole label. 投資有価証券 is also part
+# of 投資有価証券の取得による支出, 投資有価証券売却益 and more. IFRS filers have no
+# such balance line at all, so they fall through to 株式の保有状況 in Phase 3.
+EXACT_LABEL = {"investment_securities"}
+
 # interest-bearing debt: every element found is added up
 DEBT: list[tuple[str, str]] = [
     ("ShortTermLoansPayable", "短期借入金"),
@@ -166,15 +171,19 @@ def _local(element: str) -> str:
     return element.rsplit(":", 1)[-1]
 
 
-def _pick(facts: list[dict], elements: list[str], keywords: list[str], contexts: set[str]) -> float | None:
-    for f in facts:
-        if f["context"] in contexts and _local(f["element"]) in elements:
-            v = _num(f["value"])
-            if v is not None:
-                return v
+def _pick(facts: list[dict], elements: list[str], keywords: list[str], contexts: set[str],
+          exact: bool = False) -> float | None:
+    """By element name; else a label equal to the keyword; else (unless exact)
+    a label containing every keyword."""
+    tests = [lambda f: _local(f["element"]) in elements]
     if keywords:
+        if len(keywords) == 1:
+            tests.append(lambda f: f["label"] == keywords[0])
+        if not exact:
+            tests.append(lambda f: all(k in f["label"] for k in keywords))
+    for test in tests:
         for f in facts:
-            if f["context"] in contexts and all(k in f["label"] for k in keywords):
+            if f["context"] in contexts and test(f):
                 v = _num(f["value"])
                 if v is not None:
                     return v
@@ -249,7 +258,7 @@ def filing_years(facts: list[dict], period_end: str) -> list[dict]:
     for ctx_set, fy in ((CURRENT, end), (PRIOR, end - pd.DateOffset(years=1))):
         row: dict = {"fy_end": fy.date().isoformat()}
         for item, (elements, keywords) in ITEMS.items():
-            v = _pick(facts, elements, keywords, ctx_set)
+            v = _pick(facts, elements, keywords, ctx_set, exact=item in EXACT_LABEL)
             if v is not None and item in ("capex_ppe", "capex_intangible", "da", "dividends_paid", "buybacks"):
                 v = abs(v)
             row[item] = v

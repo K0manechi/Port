@@ -10,7 +10,7 @@ A TCI-style stock screen for Japan, built in phases. The idea comes from Chris H
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q        # 72 tests, about 10 seconds
+python -m pytest -q        # 84 tests, about 10 seconds
 python -m moat demo        # all three phases on synthetic data, no API keys needed
 ```
 
@@ -37,6 +37,8 @@ python -m moat screen --asof 2026-11-26 --known known_moats.txt
 - every 決算短信 summary for each Prime company outside finance (`/v2/fins/summary`), one request per company, about 1,500
 
 `screen` runs offline on the cache. Change thresholds in `moat/config.py` and re-run it as often as you like.
+
+A company's fins/summary file holds its whole history, so it's cached once. When you move to a later date, `fetch --asof <new date>` downloads again every company whose file is older than that date. `screen` and `portfolio` warn if you skipped that step, and the screen report shows the count as `fins_cache_older_than_asof` in the funnel.
 
 Before the first real run, copy `known_moats.example.txt` to `known_moats.txt` and write down 10 to 15 companies you're confident have moats. The report tells you where each one landed and which rule stopped it.
 
@@ -85,7 +87,7 @@ What it does, in order:
 1. Takes the `pass` and `near_miss` companies from `out/screen_<date>.csv`.
 2. Finds each one's latest 有価証券報告書 (docTypeCode 120) filed before the screen date. EDINET has no search by company, so it walks the daily document lists for the last 400 days. That's about 285 requests the first time, roughly 20 to 30 minutes. Lists are cached, so later runs only fetch new days.
 3. Downloads the filing as CSV (type=5) and pulls four sections: 事業の内容, 経営方針・経営環境及び対処すべき課題等, 事業等のリスク and the MD&A. If the CSV has fewer than two of them, it falls back to the inline XBRL original (type=1).
-4. Sends those sections to Claude (default `claude-sonnet-5-5`, change with `--model`) with a fixed rubric and a JSON schema. Each filing is read twice (`--runs`).
+4. Sends those sections to Claude (default `claude-sonnet-5-5`, change with `--model`) with a fixed rubric and a JSON schema. Each filing is read twice (`--runs`). If one filing can't be read (a refusal, an answer cut off twice, a filing too long), that company gets `read_failed` and the run goes on. A bad key, a rate limit or an outage stops the run; reads already done are cached, so run it again.
 5. Checks every quote against the filing. Whitespace and full/half-width differences are ignored, and so is punctuation on a second try. A score whose quote isn't in the text drops to 0. A moat or red flag without a real quote is thrown away.
 6. Averages the runs and gives a verdict.
 
@@ -103,6 +105,7 @@ What it does, in order:
 | `possible` | total 4 or more |
 | `weak` | below that |
 | `no_filing` / `no_text` | no 有報 found in the window, or no readable sections |
+| `read_failed` | Claude couldn't read this filing. The reason is in `read_error`. It isn't cached, so the next `read` tries again. |
 
 Outputs are `out/moat_<date>.csv` and `out/moat_report_<date>.md`. The report has a ranking and, for every company worth a look, the quotes behind each score.
 
@@ -116,8 +119,16 @@ The model already knows how these companies did after any past filing. A 2019 re
 
 ```bash
 python -m moat portfolio --asof 2026-11-26 --capital 10000000 --known known_moats.txt
-python -m moat portfolio --asof 2027-07-15 --previous out/portfolio_2026-11-26.csv   # next July
 ```
+
+Next July, give both `read` and `portfolio` the last portfolio:
+
+```bash
+python -m moat read      --asof 2027-07-15 --previous out/portfolio_2026-11-26.csv
+python -m moat portfolio --asof 2027-07-15 --previous out/portfolio_2026-11-26.csv
+```
+
+`read --previous` reads every holding, even one that failed Phase 1 or dropped out before the screen. Without it, a holding Phase 2 didn't read can't be checked against the sell triggers. `portfolio` then lists it as `holding not read in Phase 2` and warns.
 
 It uses the Phase 1 and Phase 2 outputs for that date. With `EDINET_API_KEY` and `JQUANTS_API_KEY` set it fetches what it needs; without them it works from the cache. The first run walks EDINET daily lists 1,500 days back (about 1,070 lists, about 790 more than Phase 2 already cached) to find each company's last 4 有報. That takes about an hour, once.
 
@@ -131,7 +142,7 @@ Each company goes through these gates in order. The report shows where each one 
 | 2. Earnings quality | (CFO minus capex) / net income median 0.8 or more, capex / D&A median 1.5 or less, net debt / EBITDA under 2 or net cash | Buffett |
 | 3. Price | the 10-year FCF growth today's EV implies (reverse DCF, 8% discount, 1% terminal growth, from the last 3 years' average FCF) is at or below the company's 10-year sales growth | Buffett |
 
-Operating ROIC = after-tax operating profit / (equity + interest-bearing debt − excess cash − 投資有価証券). Operating profit doesn't include returns on securities, so they come out of the capital too.
+Operating ROIC = after-tax operating profit / (equity + interest-bearing debt − excess cash − 投資有価証券). Operating profit doesn't include returns on securities, so they come out of the capital too. Equity is J-Quants `ShEq`, or `Eq` (純資産) where that's blank. If equity or debt is unknown, ROIC is unknown and the company stops at Step 1.
 
 Everyone left gets a 0 to 100 score from percentile ranks:
 
@@ -148,7 +159,7 @@ Then the portfolio:
 2. Starts from equal weights and trims to the caps: 20% per name, 30% per bucket, 50% weighted overseas sales. What can't be placed stays as cash, and the report says which caps bound.
 3. Rounds to 100-share lots for `--capital` yen and shows the cash left. A name where one lot costs more than its weight is flagged.
 4. Pulls 3 years of weekly prices for the names picked and the TOPIX ETF (1306), and flags pairs whose correlation is above 0.7, overall or in the market's worst 10% of weeks. A flag never adds or drops a name.
-5. With `--previous`, a holding gets 10 bonus points, so a newcomer has to beat it clearly. A holding is sold only if Phase 2 now says `weak`, operating ROIC was under 12% two years running, or the price implies more than twice its growth record. Failing a gate is not a reason to sell.
+5. With `--previous`, a holding gets 10 bonus points, so a newcomer has to beat it clearly. A holding is sold only if Phase 2 now says `weak`, operating ROIC was under 12% two years running, or the price implies more than twice its growth record. Failing a gate, Phase 1 included, is not a reason to sell.
 
 Outputs: `out/portfolio_<date>.csv` (the names, weights, shares and every part of the score), `out/portfolio_candidates_<date>.csv` (everyone, with the stage they reached) and `out/portfolio_report_<date>.md`. The report ends with every weight and threshold used.
 
@@ -161,6 +172,7 @@ A figure is only used if it was disclosed **before** the screen date. A 決算�
 1. **DocType strings.** Annual results are picked by `CurPerType == "FY"` and `DocType` starting with `FYFinancialStatements`. I built this from the V2 docs without calling the live API. If `screen` says no company has enough history, it prints the DocType values it saw. Adjust `annual_reports()` to match.
 2. **History depth.** Your plan decides how many years of fins data you get. The screen wants 10 and needs at least 6 (`min_years`).
 3. **EqAR scale.** Equity ratio may come back as 0.45 or 45. Both are handled, but spot-check one company.
+   **ShEq.** Check that `ShEq` (株主資本) comes back filled. If V2 only sends `Eq`, Phase 3 uses `Eq` instead, but Phase 1's ROE column will be blank.
 4. **Rail and infrastructure.** These often run equity ratios under 40%, so `clean_balance_sheet` will knock them out. TCI owns railways. Look at the near misses before deciding the rule is right.
 5. **The Phase 1 ROIC figure is conservative.** It counts every liability and every security as capital, so real ROIC is higher. That's why Phase 1 keeps its looser 10% bar and the 12% bar is applied in Phase 3, where the 有報 gives debt and securities.
 6. **CFI includes buying securities and acquisitions**, so cash conversion is noisy. The rule uses the median year to dampen that.
@@ -197,7 +209,7 @@ moat/facts.py         有報 numbers and governance facts, several filings merge
 moat/valuation.py     reverse DCF
 moat/phase3.py        Phase 3 gates, score, report
 moat/portfolio.py     picking, caps, lots, correlation, changes since last time
-tests/                72 tests
+tests/                84 tests
 ```
 
 ## Roadmap

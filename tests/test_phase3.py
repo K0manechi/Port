@@ -152,3 +152,41 @@ def test_read_pairs(tmp_path):
     f.write_text("code,bucket\n# comment\n1001,rail\n20010,exchange\n", encoding="utf-8")
     assert read_pairs(str(f), "bucket") == {"10010": "rail", "20010": "exchange"}
     assert read_pairs(str(tmp_path / "missing.csv"), "bucket") == {}
+
+
+def test_holding_that_failed_phase1_is_kept_not_sold(inputs):
+    # next July, moat-7 slips to a Phase 1 fail; Phase 2 read it (read --previous)
+    screen = inputs["screen"].copy()
+    screen.loc[screen["code"] == "10070", "status"] = "fail"
+    i = dict(inputs, screen=screen)
+    t, *_ = _run(i)
+    s = t.set_index("code")
+    assert s.loc["10070", "stage"] == "Phase 1 fail" and not s.loc["10070", "eligible"]
+    t, _, res = _run(i, previous={"10070"})
+    s = t.set_index("code")
+    assert s.loc["10070", "eligible"] and s.loc["10070", "forced_sell"] == ""
+    assert "10070" in set(res["portfolio"]["code"])    # failing a gate is not a reason to sell
+
+
+def test_holding_phase2_never_read_is_flagged_not_silently_sold(inputs):
+    t, funnel, res = _run(inputs, previous={"10070", "30010"})  # 30010: Phase 1 fail, never read
+    s = t.set_index("code")
+    assert s.loc["30010", "stage"] == "holding not read in Phase 2"
+    assert "read --previous" in s.loc["30010", "why"] and not s.loc["30010", "eligible"]
+    assert funnel["holding not read in Phase 2"] == 1
+    ch = res["changes"].set_index("code")
+    assert ch.loc["30010", "why"] == "dropped out at: holding not read in Phase 2"
+
+
+def test_no_phase2_companies_is_a_clear_error(inputs):
+    with pytest.raises(RuntimeError, match="nothing to score"):
+        run_phase3(inputs["screen"], inputs["moat"].iloc[0:0], inputs["annual"], {}, inputs["cfg"])
+
+
+def test_no_filing_numbers_at_all_still_writes_a_report(inputs, tmp_path):
+    # e.g. no EDINET key and an empty cache: every company stops at "no 有報 data"
+    cfg = dataclasses.replace(inputs["cfg"], out_dir=str(tmp_path))
+    t, funnel, res = _run(inputs, details={"none": None})
+    assert (t["stage"].isin(["no 有報 data", "waiting for your review", "Phase 2 verdict"])).all()
+    paths = write_phase3(t, funnel, res, ASOF, cfg)
+    assert "## Dropped before scoring" in paths["report"].read_text(encoding="utf-8")
