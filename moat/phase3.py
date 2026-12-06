@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .cache import write_atomic
 from .config import Config
 from .edinet import cached_document, cached_document_lists, latest_yuho
 from .facts import facts_from_csv_zip, facts_from_xbrl_zip, filing_years, governance, merge_filings
@@ -25,14 +26,25 @@ from .portfolio import changes, correlation_report, select, to_lots, weekly_retu
 from .valuation import implied_growth
 
 STAGES = [
+    "holding not read in Phase 2",  # in --previous but not in moat_<date>.csv
     "Phase 2 verdict",          # not strong / possible
     "waiting for your review",  # check_by_hand, not yet marked in reviewed_verdicts.csv
     "Phase 1 near miss",        # failed a rule other than the equity ratio
+    "Phase 1 fail",             # a holding read in Phase 2 although Phase 1 failed it
     "no 有報 data",
     "Step 1: operating ROIC",
     "Step 2: earnings quality",
     "Step 3: price",
     "scored",
+]
+
+# What company_numbers() fills in. A company without 有報 data gets none of
+# them, so the table gets every column up front (all NaN if nobody has data).
+NUMBER_COLS = [
+    "detail_years", "detail_first_fy", "detail_last_fy", "op_roic_median", "op_roic_min",
+    "roic_below_bar_2y", "fcf_ni_median", "capex_da_median", "net_debt", "nd_ebitda", "market_cap", "ev",
+    "fcf0", "implied_growth", "achieved_growth", "growth_gap", "fcf_ev", "fcf_ev_spread", "cross_holdings",
+    "cross_holdings_source", "netcash_xh_mcap", "pbr", "payout_5y", "has_parent", "outside_director_share",
 ]
 
 
@@ -77,8 +89,7 @@ def filing_facts(cfg: Config, filing: pd.Series, client) -> list[dict]:
         if data:
             facts = facts_from_xbrl_zip(data)
     if facts:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(facts, ensure_ascii=False), encoding="utf-8")
+        write_atomic(cache, json.dumps(facts, ensure_ascii=False))
     return facts
 
 
@@ -131,6 +142,8 @@ def company_numbers(annual: pd.DataFrame, detail: dict | None, srow: pd.Series, 
     for _, d in yrs.iterrows():
         j = jq[d["ym"]]
         sales, op, sheq, cash = _f(j["Sales"]), _f(j["OP"]), _f(j["ShEq"]), _f(j["CashEq"])
+        if math.isnan(sheq):  # 株主資本 blank: 純資産 is the next best capital figure
+            sheq = _f(j.get("Eq"))
         ni = _f(j["NP"]) if not math.isnan(_f(j["NP"])) else _f(d.get("net_income"))
         cfo = _f(d.get("cfo")) if not math.isnan(_f(d.get("cfo"))) else _f(j["CFO"])
         capex_parts = [_f(d.get("capex_ppe")), _f(d.get("capex_intangible"))]
@@ -147,7 +160,9 @@ def company_numbers(annual: pd.DataFrame, detail: dict | None, srow: pd.Series, 
         excess = max(0.0, (0.0 if math.isnan(cash) else cash) - sales * cfg.operating_cash_months / 12)
         ic = sheq + debt - excess - inv
         nopat = op * (1 - cfg.tax_rate)
-        if ic > 0:
+        if math.isnan(ic) or math.isnan(nopat):  # equity, debt or profit unknown
+            roic = float("nan")
+        elif ic > 0:
             roic = nopat / ic
         else:  # runs on no operating capital at all
             roic = 1.0 if op > 0 else float("nan")
@@ -277,6 +292,9 @@ def run_phase3(screen: pd.DataFrame, moat: pd.DataFrame, annual: pd.DataFrame, d
         elif r["phase1_status"] == "near_miss" and str(r["failed_rules"]).strip() != "clean_balance_sheet":
             stage = "Phase 1 near miss"
             why.append(f"failed {r['failed_rules']}")
+        elif r["phase1_status"] not in ("pass", "near_miss"):
+            stage = "Phase 1 fail"
+            why.append(f"Phase 1 status {r['phase1_status'] or 'not screened'}")
         elif nums.get("detail_years", 0) < cfg.min_detail_years:
             stage = "no 有報 data"
             why.append(f"{nums.get('detail_years', 0)} years found")
@@ -284,7 +302,9 @@ def run_phase3(screen: pd.DataFrame, moat: pd.DataFrame, annual: pd.DataFrame, d
             stage = None
             if not (nums["op_roic_median"] >= cfg.op_roic_median_min and nums["op_roic_min"] >= cfg.op_roic_floor):
                 stage = "Step 1: operating ROIC"
-                why.append(f"median {nums['op_roic_median']:.1%}, worst {nums['op_roic_min']:.1%}")
+                why.append("operating ROIC unknown (equity, debt or profit missing)"
+                           if math.isnan(nums["op_roic_median"]) else
+                           f"median {nums['op_roic_median']:.1%}, worst {nums['op_roic_min']:.1%}")
             q = []
             if not nums["fcf_ni_median"] >= cfg.min_fcf_ni:
                 q.append(f"FCF/NI {nums['fcf_ni_median']:.2f}")
@@ -317,7 +337,22 @@ def run_phase3(screen: pd.DataFrame, moat: pd.DataFrame, annual: pd.DataFrame, d
         r["forced_sell"] = "; ".join(sell)
         rows.append(r)
 
+    # A holding Phase 2 didn't read can't be checked against the sell triggers.
+    # Don't let it vanish quietly: list it, and say how to fix it.
+    for code in sorted(previous - set(moat["code"])):
+        rows.append({"code": code, "name": s.loc[code, "name"] if code in s.index else "",
+                     "verdict": "not read", "incumbent": True, "detail_years": 0, "forced_sell": "",
+                     "bucket": buckets.get(code, "unknown"), "overseas_share": cfg.overseas_unknown,
+                     "stage": "holding not read in Phase 2",
+                     "why": "run `python -m moat read --previous <last portfolio CSV>` for this date"})
+
+    if not rows:
+        raise RuntimeError("Phase 2 has no companies for this date, so there is nothing to score. "
+                           "Check the moat_<date>.csv and screen reports.")
     t = pd.DataFrame(rows)
+    for c in NUMBER_COLS:
+        if c not in t.columns:
+            t[c] = np.nan
     # holdings stay eligible unless a sell trigger fired: failing a gate is not a reason to sell
     eligible = (t["stage"] == "scored") | (t["incumbent"] & (t["forced_sell"] == "")
                                             & (t["detail_years"] >= cfg.min_detail_years))

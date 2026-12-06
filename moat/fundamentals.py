@@ -2,7 +2,7 @@
 
 The one rule that matters: a figure can only be used if it was disclosed
 before the screen date. `annual_reports(..., asof)` enforces that, and
-tests/test_no_lookahead.py checks it by scrambling everything after asof.
+tests/test_point_in_time.py checks it by scrambling everything after asof.
 """
 
 from __future__ import annotations

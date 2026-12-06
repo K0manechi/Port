@@ -87,3 +87,47 @@ def test_old_asof_is_refused():
     with pytest.raises(LookaheadError, match="leak"):
         check_asof("2024-06-30", cfg, False, today)
     check_asof("2024-06-30", cfg, True, today)
+
+
+def test_one_failed_read_skips_that_company_only(demo):
+    from moat.reader import ReadError
+    cfg, kinds = demo
+
+    class Flaky(FakeReader):
+        fail = True
+
+        def read(self, name, code, sections):
+            if code == "10020" and self.fail:
+                self.calls.append((code, 0))
+                raise ReadError(f"{code}: the model refused (general_harms)")
+            return super().read(name, code, sections)
+
+    candidates = load_candidates(cfg, ASOF)
+    reader = Flaky(fake_answer(kinds))
+    df, evidence, funnel = run_from_sources(cfg, ASOF, candidates, make_edinet_demo(kinds), reader)
+    row = df.set_index("code").loc["10020"]
+    assert row["verdict"] == "read_failed" and "general_harms" in row["read_error"]
+    assert funnel["read_failed"] == 1 and funnel["strong"] == 4   # everyone else was read
+    text = write_phase2(df, evidence, funnel, ASOF, cfg)["report"].read_text(encoding="utf-8")
+    assert "read_failed" in text and "general_harms" in text
+    # the failure wasn't cached: the next run reads only that company
+    reader2 = FakeReader(fake_answer(kinds))
+    df2, _, _ = run_from_sources(cfg, ASOF, candidates, make_edinet_demo(kinds), reader2)
+    assert {c for c, _ in reader2.calls} == {"10020"}
+    assert df2.set_index("code").loc["10020", "verdict"] == "strong"
+
+
+def test_holdings_are_read_whatever_their_phase1_status(demo, tmp_path):
+    from moat.phase2 import read_previous
+    cfg, kinds = demo
+    prev = tmp_path / "portfolio.csv"
+    prev.write_text("code,name,target_weight\n30010,cyclical one,0.1\n2001,illiquid one,0.1\n10010,m,0.1\n",
+                    encoding="utf-8-sig")
+    holdings = read_previous(str(prev))
+    assert holdings["code"].tolist() == ["30010", "20010", "10010"]
+    c = load_candidates(cfg, ASOF, holdings=holdings).set_index("code")
+    assert c.loc["30010", "status"] == "fail"           # failed Phase 1, still read
+    assert c.loc["20010", "status"] == "not_screened"   # dropped before the screen, still read
+    assert c.loc["20010", "name"] == "illiquid one"
+    assert len(c) == 19 + 2                             # 10010 was a candidate anyway
+    assert read_previous(None).empty

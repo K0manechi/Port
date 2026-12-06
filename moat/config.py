@@ -99,7 +99,7 @@ class Config:
     # ---- Phase 2: LLM read ----
     llm_model: str = "claude-sonnet-5-5"
     llm_runs: int = 2                 # read each filing this many times, compare
-    llm_max_tokens: int = 6000
+    llm_max_tokens: int = 16000      # thinking counts against this; a cut-off retries at 2x
     max_chars_per_section: int = 30_000
     min_quote_chars: int = 8          # shorter quotes prove nothing
     # The LLM already knows how companies did after any past filing, so a

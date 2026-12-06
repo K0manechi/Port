@@ -38,6 +38,11 @@ ITEMS: dict[str, tuple[list[str], list[str]]] = {
     "investment_securities": (["InvestmentSecurities"], ["投資有価証券"]),
 }
 
+# Items whose label fallback must match the whole label. 投資有価証券 is also part
+# of 投資有価証券の取得による支出, 投資有価証券売却益 and more. IFRS filers have no
+# such balance line at all, so they fall through to 株式の保有状況 in Phase 3.
+EXACT_LABEL = {"investment_securities"}
+
 # interest-bearing debt: every element found is added up
 DEBT: list[tuple[str, str]] = [
     ("ShortTermLoansPayable", "短期借入金"),
@@ -166,15 +171,19 @@ def _local(element: str) -> str:
     return element.rsplit(":", 1)[-1]
 
 
-def _pick(facts: list[dict], elements: list[str], keywords: list[str], contexts: set[str]) -> float | None:
-    for f in facts:
-        if f["context"] in contexts and _local(f["element"]) in elements:
-            v = _num(f["value"])
-            if v is not None:
-                return v
+def _pick(facts: list[dict], elements: list[str], keywords: list[str], contexts: set[str],
+          exact: bool = False) -> float | None:
+    """By element name; else a label equal to the keyword; else (unless exact)
+    a label containing every keyword."""
+    tests = [lambda f: _local(f["element"]) in elements]
     if keywords:
+        if len(keywords) == 1:
+            tests.append(lambda f: f["label"] == keywords[0])
+        if not exact:
+            tests.append(lambda f: all(k in f["label"] for k in keywords))
+    for test in tests:
         for f in facts:
-            if f["context"] in contexts and all(k in f["label"] for k in keywords):
+            if f["context"] in contexts and test(f):
                 v = _num(f["value"])
                 if v is not None:
                     return v
@@ -242,14 +251,20 @@ def governance(facts: list[dict]) -> dict:
     return out
 
 
+def _prior_year_end(end: pd.Timestamp) -> pd.Timestamp:
+    """One year back. A month-end stays a month-end: 2025-02-28 -> 2024-02-29."""
+    prior = end - pd.DateOffset(years=1)
+    return prior + pd.offsets.MonthEnd(0) if end.is_month_end else prior
+
+
 def filing_years(facts: list[dict], period_end: str) -> list[dict]:
     """Two rows, 当期 and 前期, keyed by fiscal year end."""
     end = pd.Timestamp(period_end)
     rows = []
-    for ctx_set, fy in ((CURRENT, end), (PRIOR, end - pd.DateOffset(years=1))):
+    for ctx_set, fy in ((CURRENT, end), (PRIOR, _prior_year_end(end))):
         row: dict = {"fy_end": fy.date().isoformat()}
         for item, (elements, keywords) in ITEMS.items():
-            v = _pick(facts, elements, keywords, ctx_set)
+            v = _pick(facts, elements, keywords, ctx_set, exact=item in EXACT_LABEL)
             if v is not None and item in ("capex_ppe", "capex_intangible", "da", "dividends_paid", "buybacks"):
                 v = abs(v)
             row[item] = v
@@ -261,13 +276,17 @@ def filing_years(facts: list[dict], period_end: str) -> list[dict]:
 
 
 def merge_filings(per_filing: list[tuple[str, list[dict]]]) -> pd.DataFrame:
-    """[(submitted, rows)] -> one row per fiscal year; the later filing wins, item by item."""
+    """[(submitted, rows)] -> one row per fiscal year; the later filing wins, item by item.
+
+    Years are matched by year and month, so a year end that two filings date a
+    day or two apart (a 52/53-week year, say) is still one year.
+    """
     frames = []
     for submitted, rows in per_filing:
         for r in rows:
-            frames.append(dict(r, _submitted=submitted))
+            frames.append(dict(r, _submitted=submitted, _ym=str(r["fy_end"])[:7]))
     if not frames:
         return pd.DataFrame()
-    df = pd.DataFrame(frames).sort_values(["fy_end", "_submitted"])
-    merged = df.groupby("fy_end").agg(lambda s: s.dropna().iloc[-1] if s.notna().any() else None)
-    return merged.drop(columns="_submitted").reset_index()
+    df = pd.DataFrame(frames).sort_values(["_ym", "_submitted"])
+    merged = df.groupby("_ym").agg(lambda s: s.dropna().iloc[-1] if s.notna().any() else None)
+    return merged.drop(columns="_submitted").reset_index(drop=True)

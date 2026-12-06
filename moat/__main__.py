@@ -26,8 +26,9 @@ from .demo import (ASOF as DEMO_ASOF, DEMO_BUCKETS, demo_prices, fake_answer, ma
 from .edinet import Edinet, EdinetError, edinet_key_from_env
 from .fundamentals import annual_reports, parse_bars, parse_fins, parse_master, parse_prices
 from .jquants import (JQuants, JQuantsError, api_key_from_env, cached_bars_range,
-                      cached_bars_window, cached_fins, cached_master)
-from .phase2 import LookaheadError, check_asof, load_candidates, run_from_sources, write_phase2
+                      cached_bars_window, cached_fins, cached_master, fins_fetched_before)
+from .phase2 import (LookaheadError, check_asof, load_candidates, read_previous, run_from_sources,
+                     write_phase2)
 from .phase3 import (build_portfolio, load_details, load_phase_outputs, read_pairs, run_phase3,
                      write_phase3)
 from .reader import AnthropicReader, FakeReader
@@ -84,9 +85,18 @@ def cmd_fetch(args, cfg: Config) -> int:
     print(f"prices, last {cfg.liquidity_days} trading days ...")
     cached_bars_window(cfg, args.asof, cfg.liquidity_days, client)
     print(f"fins/summary for {len(uni)} companies (one request each, cached) ...")
-    cached_fins(cfg, uni["code"], client, refresh=args.refresh, progress=True)
+    cached_fins(cfg, uni["code"], client, refresh=args.refresh, progress=True, asof=args.asof)
     print("done. Next: python -m moat screen --asof", args.asof)
     return 0
+
+
+def _warn_stale_fins(cfg: Config, codes, asof: str) -> int:
+    stale = fins_fetched_before(cfg, codes, asof)
+    if stale:
+        print(f"warning: the fins/summary cache for {len(stale)} companies was downloaded before {asof}, "
+              f"so any results disclosed since then are missing. Run `python -m moat fetch --asof {asof}` "
+              f"first (it re-downloads only those).", file=sys.stderr)
+    return len(stale)
 
 
 def cmd_screen(args, cfg: Config) -> int:
@@ -95,6 +105,9 @@ def cmd_screen(args, cfg: Config) -> int:
     fins = parse_fins(cached_fins(cfg, uni["code"]))
     bars = parse_bars(cached_bars_window(cfg, args.asof, cfg.liquidity_days))
     result, funnel = run_screen(master, fins, bars, args.asof, cfg)
+    stale = _warn_stale_fins(cfg, uni["code"], args.asof)
+    if stale:
+        funnel["fins_cache_older_than_asof"] = stale  # shows in the report's funnel table
     if not fins.empty and funnel["enough_history"] == 0:
         # Most likely the DocType or CurPerType strings differ from what
         # annual_reports() expects. Show what came back so it can be fixed.
@@ -110,10 +123,12 @@ def cmd_screen(args, cfg: Config) -> int:
 def cmd_read(args, cfg: Config) -> int:
     cfg = dataclasses.replace(cfg, llm_runs=args.runs, llm_model=args.model)
     check_asof(args.asof, cfg, args.allow_past)
-    candidates = load_candidates(cfg, args.asof)
+    holdings = read_previous(args.previous)
+    candidates = load_candidates(cfg, args.asof, holdings=holdings)
     if args.limit:
         candidates = candidates.head(args.limit)
-    print(f"{len(candidates)} candidates from the Phase 1 screen ({', '.join(cfg.phase2_statuses)})")
+    print(f"{len(candidates)} candidates from the Phase 1 screen ({', '.join(cfg.phase2_statuses)}"
+          + (f", plus the {len(holdings)} holdings in {args.previous}" if len(holdings) else "") + ")")
     client = Edinet(edinet_key_from_env(), cfg)
     reader = AnthropicReader(cfg.llm_model, cfg.llm_max_tokens)
     df, evidence, funnel = run_from_sources(cfg, args.asof, candidates, client, reader, progress=True)
@@ -130,12 +145,10 @@ def cmd_portfolio(args, cfg: Config) -> int:
     ed = Edinet(ed_key, cfg) if ed_key else None
     if ed is None:
         print("EDINET_API_KEY not set: using cached 有報 only")
+    _warn_stale_fins(cfg, codes, args.asof)
     annual = annual_reports(parse_fins(cached_fins(cfg, codes)), args.asof)
     details = load_details(cfg, args.asof, codes, ed, progress=True)
-    previous = set()
-    if args.previous:
-        prev = pd.read_csv(args.previous, dtype={"code": str}, encoding="utf-8-sig")
-        previous = set(prev["code"])
+    previous = set(read_previous(args.previous)["code"])
     table, funnel = run_phase3(screen, moat_df, annual, details, cfg,
                                reviewed=read_pairs(cfg.reviewed_file, "verdict"),
                                buckets=read_pairs(cfg.buckets_file, "bucket"), previous=previous)
@@ -149,6 +162,10 @@ def cmd_portfolio(args, cfg: Config) -> int:
     result = build_portfolio(table, cfg, prices, args.asof, previous)
     known = read_known(args.known)
     _print_summary(funnel, write_phase3(table, funnel, result, args.asof, cfg, known=known, screen=screen))
+    unread = table.loc[table["stage"] == "holding not read in Phase 2", "code"].str[:4].tolist()
+    if unread:
+        print(f"warning: holdings {', '.join(unread)} weren't read in Phase 2, so they were dropped. "
+              f"Run `python -m moat read --asof {args.asof} --previous {args.previous}`, then this again.")
     return 0
 
 
@@ -168,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--runs", type=int, default=Config.llm_runs, help="reads per filing")
     r.add_argument("--model", default=Config.llm_model)
     r.add_argument("--limit", type=int, default=0, help="only the first N candidates (try 5 first)")
+    r.add_argument("--previous", help="last portfolio CSV: its holdings are read whatever their Phase 1 status")
     r.add_argument("--allow-past", action="store_true",
                    help="allow an old asof. The read will know the future, so don't treat it as a test.")
     q = sub.add_parser("portfolio", help="Phase 3: price check, score and portfolio")

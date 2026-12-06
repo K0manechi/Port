@@ -164,3 +164,59 @@ def test_correlation_in_worst_weeks():
     assert rep.loc[("A", "B"), "flag"] and rep.loc[("A", "B"), "corr_all"] > 0.9
     assert not rep.loc[("A", "C"), "flag"]
     assert rep.loc[("A", "B"), "worst_weeks"] == 16
+
+
+# ---------------------------------------------------------------- fixes from the audit
+
+def test_label_fallback_for_investment_securities_must_match_exactly():
+    data = _csv([
+        # IFRS: no 投資有価証券 balance, only cash-flow and P&L lines that contain the word
+        ["jpigp_cor:PurchaseOfInvestmentSecuritiesInvCFIFRS", "投資有価証券の取得による支出",
+         "CurrentYearDuration", "-5000"],
+        ["jpigp_cor:GainOnSaleOfInvestmentSecuritiesIFRS", "投資有価証券売却益", "CurrentYearDuration", "300"],
+    ])
+    cur, _ = filing_years(facts_from_csv_zip(data), "2026-03-31")
+    assert cur["investment_securities"] is None   # Phase 3 then falls back to 株式の保有状況
+    data = _csv([
+        ["jpcrp030000-asr_E1-000:OwnSecurities", "投資有価証券", "CurrentYearInstant", "7000"],
+        ["jppfs_cor:PurchaseOfInvestmentSecuritiesInvCF", "投資有価証券の取得による支出",
+         "CurrentYearDuration", "-5000"],
+    ])
+    cur, _ = filing_years(facts_from_csv_zip(data), "2026-03-31")
+    assert cur["investment_securities"] == 7000
+
+
+def _numbers(sheq, eq):
+    from moat.phase3 import company_numbers
+    annual = pd.DataFrame([{"fy_end": pd.Timestamp(f"{y}-03-31"), "Sales": 1e10, "OP": 1e9, "NP": 7e8,
+                            "ShEq": sheq, "Eq": eq, "CashEq": 0.0, "CFO": 9e8} for y in (2025, 2026)])
+    years = pd.DataFrame([{"fy_end": f"{y}-03-31", "cfo": 9e8, "capex_ppe": 2e8, "capex_intangible": None,
+                           "da": 2e8, "debt": 0.0, "investment_securities": 0.0, "cross_holdings": None,
+                           "net_income": 7e8, "dividends_paid": 2e8, "buybacks": 0.0} for y in (2025, 2026)])
+    srow = pd.Series({"market_cap": 1e10, "sales_cagr": 0.05})
+    return company_numbers(annual, {"years": years, "gov": {}}, srow, Config())
+
+
+def test_unknown_equity_is_not_free_capital():
+    assert math.isnan(_numbers(np.nan, np.nan)["op_roic_median"])      # was 100%
+    assert math.isclose(_numbers(np.nan, 5e9)["op_roic_median"], 0.14)  # falls back to 純資産
+    assert math.isclose(_numbers(7e9, 5e9)["op_roic_median"], 0.10)     # 株主資本 first
+
+
+
+
+def test_feb_year_end_after_a_leap_year_is_one_year():
+    newer = filing_years([], "2025-02-28")
+    assert [r["fy_end"] for r in newer] == ["2025-02-28", "2024-02-29"]
+    older = filing_years([], "2024-02-29")
+    assert [r["fy_end"] for r in older] == ["2024-02-29", "2023-02-28"]
+    merged = merge_filings([("2025-05-20", newer), ("2024-05-20", older)])
+    assert merged["fy_end"].tolist() == ["2023-02-28", "2024-02-29", "2025-02-28"]
+    assert filing_years([], "2025-03-20")[1]["fy_end"] == "2024-03-20"   # not a month-end: as is
+
+
+def test_year_ends_a_day_apart_merge_into_one_year():
+    # a 52/53-week year: the newer filing dates last year's end a day later
+    rows = lambda end, v: [{"fy_end": end, "cfo": v, "debt": None}]  # noqa: E731
+    merged = merge_filings([("2025-06-20", rows("2024-03-30", 2.0)), ("2024-06-20", rows("2024-03-29", 1.0))])
+    assert len(merged) == 1 and merged.iloc[0]["fy_end"] == "2024-03-30" and merged.iloc[0]["cfo"] == 2.0

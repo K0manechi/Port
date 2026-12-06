@@ -14,6 +14,10 @@ from .yuho import SECTIONS
 
 PROMPT_VERSION = "v1"
 
+
+class ReadError(RuntimeError):
+    """One filing couldn't be read (refusal, cut-off, API error). The run goes on."""
+
 MOAT_TYPES = ["regulation_or_license", "network_effect", "switching_cost", "installed_base",
               "scale_cost", "local_monopoly", "brand", "ip_or_know_how", "other"]
 CRITERIA = ["barriers_to_entry", "pricing_power", "runway", "disruption_safety"]
@@ -125,7 +129,11 @@ def build_user_message(name: str, code: str, sections: dict[str, str]) -> str:
 
 
 class AnthropicReader:
-    """Claude via the Messages API, with output_config JSON schema."""
+    """Claude via the Messages API, with output_config JSON schema.
+
+    Streams the answer, because the SDK refuses a non-streaming request
+    whose max_tokens could take over 10 minutes (the cut-off retry doubles it).
+    """
 
     def __init__(self, model: str, max_tokens: int, client=None):
         if client is None:
@@ -139,24 +147,55 @@ class AnthropicReader:
         self.model = model
         self.max_tokens = max_tokens
 
+    def _ask(self, name: str, code: str, sections: dict[str, str], tokens: int):
+        with self.client.messages.stream(
+            model=self.model,
+            max_tokens=tokens,
+            system=SYSTEM,
+            messages=[{"role": "user", "content": build_user_message(name, code, sections)}],
+            output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
+        ) as stream:
+            return stream.get_final_message()
+
     def read(self, name: str, code: str, sections: dict[str, str]) -> dict:
+        """One read. Raises ReadError for a problem with this filing only, so
+        the run can go on. Problems with the service (bad key, unknown model,
+        rate limit, outage, no network) raise RuntimeError and stop the run."""
+        try:
+            import anthropic
+        except ImportError:  # tests pass a fake client
+            anthropic = None
         tokens = self.max_tokens
         for _ in range(2):
-            resp = self.client.messages.create(
-                model=self.model,
-                max_tokens=tokens,
-                system=SYSTEM,
-                messages=[{"role": "user", "content": build_user_message(name, code, sections)}],
-                output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
-            )
+            try:
+                resp = self._ask(name, code, sections, tokens)
+            except Exception as e:
+                if anthropic is None:
+                    raise
+                if isinstance(e, anthropic.APIStatusError) and e.status_code in (400, 413):
+                    raise ReadError(f"{code}: HTTP {e.status_code}: {e.message}") from e  # this filing
+                if isinstance(e, anthropic.APIStatusError):  # key, model name, rate limit, outage
+                    raise RuntimeError(f"{code}: HTTP {e.status_code}: {e.message}. "
+                                       f"Reads so far are cached; rerun to continue.") from e
+                if isinstance(e, anthropic.APIConnectionError):
+                    raise RuntimeError(f"{code}: can't reach the Anthropic API ({e}). "
+                                       f"Reads so far are cached; rerun to continue.") from e
+                raise
             if resp.stop_reason == "max_tokens":
                 tokens *= 2
                 continue
             if resp.stop_reason == "refusal":
-                raise RuntimeError(f"{code}: the model refused")
-            text = next(b.text for b in resp.content if b.type == "text")
-            return json.loads(text)
-        raise RuntimeError(f"{code}: answer still cut off at {tokens} tokens")
+                details = getattr(resp, "stop_details", None)
+                category = getattr(details, "category", None)
+                raise ReadError(f"{code}: the model refused" + (f" ({category})" if category else ""))
+            text = next((b.text for b in resp.content if b.type == "text"), None)
+            if text is None:
+                raise ReadError(f"{code}: no text in the answer")
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as e:
+                raise ReadError(f"{code}: answer isn't valid JSON ({e})") from e
+        raise ReadError(f"{code}: answer still cut off at {tokens // 2} tokens")
 
 
 class FakeReader:

@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pandas as pd
 
+from .cache import write_atomic
 from .config import Config
 from .edinet import Edinet, cached_document, cached_document_lists, latest_yuho
 from .evidence import Source, best_evidence, combine, verify
-from .reader import CRITERIA, PROMPT_VERSION
+from .fundamentals import norm_code
+from .reader import CRITERIA, PROMPT_VERSION, ReadError
 from .yuho import SECTIONS, sections_from_csv_zip, sections_from_xbrl_zip, truncate
 
 
@@ -29,12 +31,32 @@ def check_asof(asof: str, cfg: Config, allow_past: bool, today: dt.date | None =
             f"or pass --allow-past if you only want to look, not to test.")
 
 
-def load_candidates(cfg: Config, asof: str, tag: str = "") -> pd.DataFrame:
+def read_previous(path: str | None) -> pd.DataFrame:
+    """The last portfolio CSV as (code, name). No path: empty."""
+    if not path:
+        return pd.DataFrame(columns=["code", "name"])
+    df = pd.read_csv(path, dtype={"code": str}, encoding="utf-8-sig")
+    if "name" not in df.columns:
+        df["name"] = ""
+    df["code"] = df["code"].map(norm_code)
+    return df[["code", "name"]].drop_duplicates("code").reset_index(drop=True)
+
+
+def load_candidates(cfg: Config, asof: str, tag: str = "",
+                    holdings: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Phase 1 passes and near misses, plus every current holding whatever its
+    Phase 1 status: a holding is only sold on a fresh read (see Phase 3)."""
     path = Path(cfg.out_dir, f"screen_{tag}{asof}.csv")
     if not path.exists():
         raise FileNotFoundError(f"{path} missing. Run `python -m moat screen --asof {asof}` first.")
     df = pd.read_csv(path, dtype={"code": str}, encoding="utf-8-sig")
-    return df[df["status"].isin(cfg.phase2_statuses)].reset_index(drop=True)
+    keep = df["status"].isin(cfg.phase2_statuses)
+    parts = []
+    if holdings is not None and len(holdings):
+        keep |= df["code"].isin(set(holdings["code"]))
+        # dropped before the screen (market, sector, liquidity): still read it
+        parts.append(holdings[~holdings["code"].isin(df["code"])].assign(status="not_screened"))
+    return pd.concat([df[keep], *parts], ignore_index=True)
 
 
 def extract_sections(cfg: Config, filing: pd.Series, client: Edinet | None) -> dict[str, str]:
@@ -52,8 +74,7 @@ def extract_sections(cfg: Config, filing: pd.Series, client: Edinet | None) -> d
         if data:
             sections = sections_from_xbrl_zip(data) or sections
     if sections:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(sections, ensure_ascii=False), encoding="utf-8")
+        write_atomic(cache, json.dumps(sections, ensure_ascii=False))
     return sections
 
 
@@ -64,8 +85,7 @@ def _read_cached(reader, cfg: Config, doc_id: str, run: int, name: str, code: st
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     out = reader.read(name, code, sections)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_atomic(path, json.dumps(out, ensure_ascii=False, indent=1))
     return out
 
 
@@ -90,9 +110,15 @@ def run_phase2(candidates: pd.DataFrame, filings: pd.DataFrame, sections: dict[s
             continue
         source = Source(text)
         runs = []
-        for k in range(1, cfg.llm_runs + 1):
-            raw = _read_cached(reader, cfg, f["doc_id"], k, str(base["name"]), code, text)
-            runs.append(verify(raw, source, cfg))
+        try:
+            for k in range(1, cfg.llm_runs + 1):
+                raw = _read_cached(reader, cfg, f["doc_id"], k, str(base["name"]), code, text)
+                runs.append(verify(raw, source, cfg))
+        except ReadError as e:  # not cached, so the next run tries again
+            rows.append(base | meta | {"verdict": "read_failed", "read_error": str(e)})
+            if progress:
+                print(f"  read {i + 1}/{len(candidates)} {code[:4]} {base['name']}: failed, {e}")
+            continue
         row = base | meta | combine(runs, cfg)
         row["sections_found"] = ", ".join(k for k in SECTIONS if k in text)
         rows.append(row)
@@ -103,10 +129,11 @@ def run_phase2(candidates: pd.DataFrame, filings: pd.DataFrame, sections: dict[s
     df = pd.DataFrame(rows)
     for col in ["verdict", "total", *CRITERIA, "moat_types", "red_flags", "overseas_sales_pct",
                 "disagree", "unverified_claims", "thesis", "doc_id", "period_end", "submitted",
-                "sections_found"]:
+                "sections_found", "read_error"]:
         if col not in df.columns:
             df[col] = None
-    order = {"strong": 0, "check_by_hand": 1, "possible": 2, "weak": 3, "no_text": 4, "no_filing": 5}
+    order = {"strong": 0, "check_by_hand": 1, "possible": 2, "weak": 3, "read_failed": 4, "no_text": 5,
+             "no_filing": 6}
     df = df.assign(_o=df["verdict"].map(order)).sort_values(
         ["_o", "total", "quality_score"], ascending=[True, False, False]).drop(columns="_o")
     lead = ["code", "name", "verdict", "total", *CRITERIA, "moat_types", "red_flags",
@@ -115,7 +142,7 @@ def run_phase2(candidates: pd.DataFrame, filings: pd.DataFrame, sections: dict[s
     df = df[lead + [c for c in df.columns if c not in lead]].reset_index(drop=True)
     funnel = {"candidates": len(candidates), "with_filing": int((~df["verdict"].isin(["no_filing"])).sum()),
               "with_text": int((~df["verdict"].isin(["no_filing", "no_text"])).sum())}
-    for v in ["strong", "check_by_hand", "possible", "weak"]:
+    for v in ["strong", "check_by_hand", "possible", "weak", "read_failed"]:
         funnel[v] = int((df["verdict"] == v).sum())
     return df, evidence, funnel
 
@@ -177,9 +204,11 @@ def write_phase2(df: pd.DataFrame, evidence: dict, funnel: dict, asof: str, cfg:
             md.append(f"- claims thrown out for quotes not in the filing: {int(r['unverified_claims'])}\n")
         md.append(f"- source: EDINET {r['doc_id']}, period ending {r['period_end']}, "
                   f"filed {r['submitted']}\n\n")
-    missing = df[df["verdict"].isin(["no_filing", "no_text"])]
+    missing = df[df["verdict"].isin(["no_filing", "no_text", "read_failed"])]
     if not missing.empty:
-        md += ["## Not read\n\n", _md_table(missing[["code", "name", "verdict"]])]
+        md += ["## Not read\n\n",
+               "`read_failed` reads aren't cached, so running `read` again retries them.\n\n",
+               _md_table(missing[["code", "name", "verdict", "read_error"]])]
     paths["report"].write_text("".join(md), encoding="utf-8")
     return paths
 
