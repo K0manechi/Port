@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .cache import write_atomic
 from .config import Config
 from .edinet import Edinet, cached_document, cached_document_lists, latest_yuho
 from .evidence import Source, best_evidence, combine, verify
@@ -73,8 +74,7 @@ def extract_sections(cfg: Config, filing: pd.Series, client: Edinet | None) -> d
         if data:
             sections = sections_from_xbrl_zip(data) or sections
     if sections:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(sections, ensure_ascii=False), encoding="utf-8")
+        write_atomic(cache, json.dumps(sections, ensure_ascii=False))
     return sections
 
 
@@ -85,8 +85,7 @@ def _read_cached(reader, cfg: Config, doc_id: str, run: int, name: str, code: st
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     out = reader.read(name, code, sections)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_atomic(path, json.dumps(out, ensure_ascii=False, indent=1))
     return out
 
 

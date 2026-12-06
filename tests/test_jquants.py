@@ -106,3 +106,37 @@ def test_fins_cache_older_than_asof_is_downloaded_again(tmp_path, monkeypatch):
     assert cached_fins(cfg, ["72030"], c, asof=later)[0]["v"] == "new"
     assert len(s.calls) == 2
     assert fins_fetched_before(cfg, ["72030"], later) == []
+
+
+def test_dropped_connections_are_retried_then_reported(tmp_path, monkeypatch):
+    import requests
+
+    class Flaky(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            r = self.responses.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+    monkeypatch.setattr("moat.jquants.time.sleep", lambda s: None)
+    s = Flaky([requests.ConnectionError("reset"), FakeResp(200, {"data": [{"a": 1}]})])
+    assert JQuants("key", _cfg(tmp_path), session=s).master("2026-11-26") == [{"a": 1}]
+    cfg = Config(data_dir=str(tmp_path), max_retries=2)
+    s = Flaky([requests.Timeout("slow"), requests.Timeout("slow")])
+    with pytest.raises(JQuantsError, match="no answer after 2 tries: Timeout"):
+        JQuants("key", cfg, session=s).master("2026-11-26")
+
+
+def test_cache_writes_leave_no_half_file(tmp_path, monkeypatch):
+    from moat.cache import write_atomic
+    target = tmp_path / "x" / "doc.zip"
+    write_atomic(target, b"whole")
+
+    def cut_off(src, dst):  # the process dies between writing and renaming
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("moat.cache.os.replace", cut_off)
+    with pytest.raises(KeyboardInterrupt):
+        write_atomic(target, b"replacement")
+    assert target.read_bytes() == b"whole"                            # old file untouched
+    assert [p.name for p in target.parent.iterdir()] == ["doc.zip"]   # no temp file left

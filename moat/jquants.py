@@ -21,6 +21,7 @@ from typing import Iterable
 
 import requests
 
+from .cache import write_atomic
 from .config import Config
 
 
@@ -37,19 +38,26 @@ class JQuants:
         self.session.headers.update({"x-api-key": api_key})
 
     def _get(self, path: str, params: dict) -> list[dict]:
-        """GET with pagination and backoff on 429 / 5xx."""
+        """GET with pagination, and backoff on 429 / 5xx and on dropped connections or timeouts."""
         url = self.cfg.base_url.rstrip("/") + path
         out: list[dict] = []
         params = dict(params)
         while True:
-            resp = None
+            resp, error = None, None
             for attempt in range(self.cfg.max_retries):
-                resp = self.session.get(url, params=params, timeout=60)
+                if attempt:
+                    time.sleep(min(60.0, 2.0 ** (attempt - 1)))
+                try:
+                    resp = self.session.get(url, params=params, timeout=60)
+                except requests.RequestException as e:
+                    resp, error = None, e
+                    continue
                 if resp.status_code == 429 or resp.status_code >= 500:
-                    time.sleep(min(60.0, 2.0 ** attempt))
                     continue
                 break
-            assert resp is not None
+            if resp is None:
+                raise JQuantsError(f"{path}: no answer after {self.cfg.max_retries} tries: "
+                                   f"{type(error).__name__}: {error}")
             if resp.status_code in (401, 403):
                 raise JQuantsError(
                     f"{path}: HTTP {resp.status_code}. Check the API key, and that your "
@@ -92,9 +100,7 @@ def _load(path: Path) -> list[dict] | None:
 
 
 def _save(path: Path, records: list[dict]) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    write_atomic(path, json.dumps(records, ensure_ascii=False))
 
 
 def cached_master(cfg: Config, date: str, client: JQuants | None = None) -> list[dict]:

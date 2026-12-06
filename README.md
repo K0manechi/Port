@@ -10,7 +10,7 @@ A TCI-style stock screen for Japan, built in phases. The idea comes from Chris H
 
 ```bash
 pip install -r requirements.txt
-python -m pytest -q        # 84 tests, about 10 seconds
+python -m pytest -q        # 90 tests, about 10 seconds
 python -m moat demo        # all three phases on synthetic data, no API keys needed
 ```
 
@@ -195,6 +195,7 @@ For Phase 3:
 ```
 moat/config.py        every threshold, and which of Hohn's rules each one stands for
 moat/jquants.py       V2 client (x-api-key), pagination, retries, raw JSON cache
+moat/cache.py         cache files written whole or not at all
 moat/fundamentals.py  parsing, point-in-time annual reports
 moat/universe.py      Prime ex-financials, liquidity
 moat/metrics.py       ROIC proxy, margins, pricing power, cash conversion, growth
@@ -209,7 +210,7 @@ moat/facts.py         有報 numbers and governance facts, several filings merge
 moat/valuation.py     reverse DCF
 moat/phase3.py        Phase 3 gates, score, report
 moat/portfolio.py     picking, caps, lots, correlation, changes since last time
-tests/                84 tests
+tests/                90 tests
 ```
 
 ## Roadmap

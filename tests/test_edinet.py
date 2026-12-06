@@ -95,3 +95,50 @@ def test_client_sends_key_and_reports_errors():
     assert Edinet("k", cfg, s).document("S1", 5) == b"PK.."
     with pytest.raises(EdinetError, match="EDINET_API_KEY"):
         Edinet("", cfg, s)
+
+
+class _NetResp:
+    def __init__(self, status, body=None, ctype="application/json"):
+        self.status_code, self._body = status, body or {}
+        self.headers = {"Content-Type": ctype}
+        self.text = json.dumps(self._body)
+        self.content = b""
+
+    def json(self):
+        return self._body
+
+
+class _NetSession:
+    """Each answer is a response or an exception to raise."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+
+    def get(self, url, params=None, timeout=None):
+        a = self.answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+
+def test_dropped_connections_are_retried(monkeypatch):
+    import requests
+    monkeypatch.setattr("moat.edinet.time.sleep", lambda s: None)
+    ok = _NetResp(200, {"metadata": {"status": "200"}, "results": [{"docID": "A"}]})
+    s = _NetSession([requests.ConnectionError("reset"), requests.Timeout("slow"), ok])
+    assert Edinet("SECRETKEY", Config(), session=s).documents("2026-06-25") == [{"docID": "A"}]
+
+
+def test_the_key_never_shows_in_an_error(monkeypatch):
+    import requests
+    monkeypatch.setattr("moat.edinet.time.sleep", lambda s: None)
+    cfg = Config(max_retries=2)
+    leak = requests.ConnectionError("Max retries exceeded with url: /api/v2/documents.json"
+                                    "?date=2026-06-25&type=2&Subscription-Key=SECRETKEY")
+    with pytest.raises(EdinetError) as e:
+        Edinet("SECRETKEY", cfg, session=_NetSession([leak, leak])).documents("2026-06-25")
+    assert "SECRETKEY" not in str(e.value) and "***" in str(e.value) and "2 tries" in str(e.value)
+    echo = _NetResp(400, {"message": "bad request for Subscription-Key=SECRETKEY"})
+    with pytest.raises(EdinetError) as e:
+        Edinet("SECRETKEY", cfg, session=_NetSession([echo])).documents("2026-06-25")
+    assert "SECRETKEY" not in str(e.value)

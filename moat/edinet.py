@@ -21,6 +21,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+from .cache import write_atomic
 from .config import Config
 from .fundamentals import norm_code
 
@@ -39,33 +40,46 @@ class Edinet:
         self.cfg = cfg
         self.session = session or requests.Session()
 
+    def _scrub(self, text: str) -> str:
+        """EDINET takes the key in the URL, and requests puts the URL in its error
+        messages. Keep the key out of anything that gets printed."""
+        return text.replace(self.key, "***")
+
     def _get(self, path: str, params: dict) -> requests.Response:
+        """GET with backoff on 429 / 5xx and on dropped connections or timeouts."""
         url = self.cfg.edinet_url.rstrip("/") + path
         params = dict(params, **{"Subscription-Key": self.key})
-        resp = None
+        resp, error = None, None
         for attempt in range(self.cfg.max_retries):
-            resp = self.session.get(url, params=params, timeout=120)
+            if attempt:
+                time.sleep(min(60.0, 2.0 ** (attempt - 1)))
+            try:
+                resp = self.session.get(url, params=params, timeout=120)
+            except requests.RequestException as e:
+                resp, error = None, e
+                continue
             if resp.status_code == 429 or resp.status_code >= 500:
-                time.sleep(min(60.0, 2.0 ** attempt))
                 continue
             break
-        assert resp is not None
+        if resp is None:
+            raise EdinetError(self._scrub(
+                f"{path}: no answer after {self.cfg.max_retries} tries: {type(error).__name__}: {error}"))
         if resp.status_code != 200:
-            raise EdinetError(f"{path}: HTTP {resp.status_code}: {resp.text[:300]}")
+            raise EdinetError(self._scrub(f"{path}: HTTP {resp.status_code}: {resp.text[:300]}"))
         return resp
 
     def documents(self, date: str) -> list[dict]:
         body = self._get("/documents.json", {"date": date, "type": 2}).json()
         status = str(body.get("metadata", {}).get("status", "200"))
         if status != "200":
-            raise EdinetError(f"documents.json {date}: {body.get('metadata')}")
+            raise EdinetError(self._scrub(f"documents.json {date}: {body.get('metadata')}"))
         return body.get("results") or []
 
     def document(self, doc_id: str, kind: int) -> bytes:
         resp = self._get(f"/documents/{doc_id}", {"type": kind})
         ctype = resp.headers.get("Content-Type", "")
         if "json" in ctype:  # EDINET answers errors for a document as JSON
-            raise EdinetError(f"document {doc_id} type={kind}: {resp.text[:300]}")
+            raise EdinetError(self._scrub(f"document {doc_id} type={kind}: {resp.text[:300]}"))
         return resp.content
 
 
@@ -99,7 +113,7 @@ def cached_document_lists(cfg: Config, asof: str, client: Edinet | None = None,
                 # recent lists can still change (withdrawals), so only
                 # freeze them once they are a week old
                 if day < dt.date.today() - dt.timedelta(days=7):
-                    path.write_text(json.dumps(recs, ensure_ascii=False), encoding="utf-8")
+                    write_atomic(path, json.dumps(recs, ensure_ascii=False))
                 fetched += 1
                 time.sleep(cfg.edinet_pause_s)
                 if progress and fetched % 20 == 0:
@@ -145,6 +159,6 @@ def cached_document(cfg: Config, doc_id: str, kind: int, client: Edinet | None =
     if client is None:
         return None
     data = client.document(doc_id, kind)
-    path.write_bytes(data)
+    write_atomic(path, data)
     time.sleep(cfg.edinet_pause_s)
     return data

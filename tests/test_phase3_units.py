@@ -203,3 +203,20 @@ def test_unknown_equity_is_not_free_capital():
     assert math.isclose(_numbers(7e9, 5e9)["op_roic_median"], 0.10)     # 株主資本 first
 
 
+
+
+def test_feb_year_end_after_a_leap_year_is_one_year():
+    newer = filing_years([], "2025-02-28")
+    assert [r["fy_end"] for r in newer] == ["2025-02-28", "2024-02-29"]
+    older = filing_years([], "2024-02-29")
+    assert [r["fy_end"] for r in older] == ["2024-02-29", "2023-02-28"]
+    merged = merge_filings([("2025-05-20", newer), ("2024-05-20", older)])
+    assert merged["fy_end"].tolist() == ["2023-02-28", "2024-02-29", "2025-02-28"]
+    assert filing_years([], "2025-03-20")[1]["fy_end"] == "2024-03-20"   # not a month-end: as is
+
+
+def test_year_ends_a_day_apart_merge_into_one_year():
+    # a 52/53-week year: the newer filing dates last year's end a day later
+    rows = lambda end, v: [{"fy_end": end, "cfo": v, "debt": None}]  # noqa: E731
+    merged = merge_filings([("2025-06-20", rows("2024-03-30", 2.0)), ("2024-06-20", rows("2024-03-29", 1.0))])
+    assert len(merged) == 1 and merged.iloc[0]["fy_end"] == "2024-03-30" and merged.iloc[0]["cfo"] == 2.0

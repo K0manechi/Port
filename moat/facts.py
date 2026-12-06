@@ -251,11 +251,17 @@ def governance(facts: list[dict]) -> dict:
     return out
 
 
+def _prior_year_end(end: pd.Timestamp) -> pd.Timestamp:
+    """One year back. A month-end stays a month-end: 2025-02-28 -> 2024-02-29."""
+    prior = end - pd.DateOffset(years=1)
+    return prior + pd.offsets.MonthEnd(0) if end.is_month_end else prior
+
+
 def filing_years(facts: list[dict], period_end: str) -> list[dict]:
     """Two rows, 当期 and 前期, keyed by fiscal year end."""
     end = pd.Timestamp(period_end)
     rows = []
-    for ctx_set, fy in ((CURRENT, end), (PRIOR, end - pd.DateOffset(years=1))):
+    for ctx_set, fy in ((CURRENT, end), (PRIOR, _prior_year_end(end))):
         row: dict = {"fy_end": fy.date().isoformat()}
         for item, (elements, keywords) in ITEMS.items():
             v = _pick(facts, elements, keywords, ctx_set, exact=item in EXACT_LABEL)
@@ -270,13 +276,17 @@ def filing_years(facts: list[dict], period_end: str) -> list[dict]:
 
 
 def merge_filings(per_filing: list[tuple[str, list[dict]]]) -> pd.DataFrame:
-    """[(submitted, rows)] -> one row per fiscal year; the later filing wins, item by item."""
+    """[(submitted, rows)] -> one row per fiscal year; the later filing wins, item by item.
+
+    Years are matched by year and month, so a year end that two filings date a
+    day or two apart (a 52/53-week year, say) is still one year.
+    """
     frames = []
     for submitted, rows in per_filing:
         for r in rows:
-            frames.append(dict(r, _submitted=submitted))
+            frames.append(dict(r, _submitted=submitted, _ym=str(r["fy_end"])[:7]))
     if not frames:
         return pd.DataFrame()
-    df = pd.DataFrame(frames).sort_values(["fy_end", "_submitted"])
-    merged = df.groupby("fy_end").agg(lambda s: s.dropna().iloc[-1] if s.notna().any() else None)
-    return merged.drop(columns="_submitted").reset_index()
+    df = pd.DataFrame(frames).sort_values(["_ym", "_submitted"])
+    merged = df.groupby("_ym").agg(lambda s: s.dropna().iloc[-1] if s.notna().any() else None)
+    return merged.drop(columns="_submitted").reset_index(drop=True)

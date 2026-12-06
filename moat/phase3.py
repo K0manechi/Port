@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .cache import write_atomic
 from .config import Config
 from .edinet import cached_document, cached_document_lists, latest_yuho
 from .facts import facts_from_csv_zip, facts_from_xbrl_zip, filing_years, governance, merge_filings
@@ -88,8 +89,7 @@ def filing_facts(cfg: Config, filing: pd.Series, client) -> list[dict]:
         if data:
             facts = facts_from_xbrl_zip(data)
     if facts:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(facts, ensure_ascii=False), encoding="utf-8")
+        write_atomic(cache, json.dumps(facts, ensure_ascii=False))
     return facts
 
 
